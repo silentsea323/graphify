@@ -1,0 +1,197 @@
+"""Stage orchestration for the deep C/C++ pass.
+
+Runs as a registered ``LanguageResolver`` (see ``resolver.py``), so its inputs are
+``(per_file, all_nodes, all_edges)`` — the tree-sitter baseline graph, mutated in
+place. It has no direct access to the scan paths/root, but at resolver time (before
+extract() relativizes them) node ``source_file`` fields are still ABSOLUTE, so we
+reconstruct the C/C++ translation-unit set and the scan root from the baseline nodes.
+
+Flow:
+  1. Collect C/C++ source files + infer the scan root from baseline node source_files.
+  2. compile_db: obtain per-TU compile flags + owning module.
+  3. clang_index: parse each TU into symbol/call/macro records.
+  4. merge: fold records into all_nodes/all_edges (dedup by aligned id, add precise
+     EXTRACTED cross-module calls, prune superseded INFERRED calls, add macro nodes).
+
+Any failure raises out to ``resolver.resolve_cpp_deep`` which keeps the baseline.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+_LOG = logging.getLogger(__name__)
+
+_CPP_TU_SUFFIXES = {".c", ".cpp", ".cc", ".cxx", ".cu"}
+_CPP_ANY_SUFFIXES = _CPP_TU_SUFFIXES | {".h", ".hpp", ".hh", ".hxx", ".cuh"}
+
+
+def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict]) -> None:
+    """Enhance the graph in place with the libclang-derived C/C++ semantics."""
+    from graphify.cpp_deep.compile_db import obtain_compile_units
+    from graphify.cpp_deep.clang_index import parse_translation_unit
+    from graphify.cpp_deep.merge import merge_into_graph
+
+    cpp_files, root = _collect_cpp_files(all_nodes)
+    if not cpp_files:
+        _LOG.debug("cpp-deep: no C/C++ source files found in baseline; nothing to do")
+        return
+
+    tu_files = [p for p in cpp_files if p.suffix.lower() in _CPP_TU_SUFFIXES]
+    if not tu_files:
+        _LOG.debug("cpp-deep: only headers present, no translation units to parse")
+        return
+
+    compile_db = os.environ.get("GRAPHIFY_CPP_COMPILE_DB", "").strip() or None
+    units = obtain_compile_units(tu_files, root, compile_db=compile_db)
+    if not units:
+        _LOG.warning("cpp-deep: no compile units resolved; keeping tree-sitter baseline")
+        return
+
+    # Map resolved abs source path -> baseline SYMBOL STEM (for symbol ids) and ->
+    # baseline FILE-NODE id (for `contains` parents), so cpp_deep ids key off exactly
+    # what the tree-sitter baseline produced — the header-dedup correctness hinge,
+    # robust to whatever cache_root the baseline ran with.
+    stem_map = _baseline_file_ids(all_nodes)
+    file_id_map = _baseline_file_node_ids(all_nodes)
+
+    def _stem_of(abs_path: Path) -> str:
+        rp = abs_path.resolve()
+        # Exact file first, then the extension-dropped sibling key: the baseline
+        # collapses Foo.h and Foo.c to one `_file_stem`, so a declaration in a header
+        # must resolve to the SAME stem as its definition in the sibling source
+        # (which is where the baseline symbol node actually lives). Without this a
+        # header-declared symbol falls back to a relativized stem and splits off.
+        return stem_map.get(rp) or stem_map.get(rp.with_suffix("")) or ""
+
+    def _file_id_of(abs_path: Path) -> str:
+        rp = abs_path.resolve()
+        return file_id_map.get(rp, "")
+
+    results = []
+    parse_errors = 0
+    for unit in units:
+        res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
+        if res.diagnostics:
+            parse_errors += 1
+            _LOG.debug("cpp-deep: %s diagnostics: %s", unit.path.name, res.diagnostics[:3])
+        results.append(res)
+
+    stats = merge_into_graph(results, all_nodes, all_edges)
+    _LOG.info(
+        "cpp-deep complete: %d TUs (%d with diagnostics), %s",
+        len(units), parse_errors, stats,
+    )
+
+
+def _baseline_file_ids(all_nodes: list[dict]) -> dict[Path, str]:
+    """Map resolved abs source path -> baseline SYMBOL STEM for that file.
+
+    cpp_deep must key its symbol ids off the SAME stem the tree-sitter baseline used
+    (``make_id(_file_stem(path), name)``) or a symbol splits into two nodes. The
+    file-node id is NOT a reliable source for that stem: depending on cache_root it
+    can be ``make_id(abs_path)`` or a doubled relativized form, and neither equals
+    ``make_id(_file_stem(path))``.
+
+    Instead we recover the stem from the baseline's own SYMBOL nodes: a function node
+    has id ``make_id(stem, name)`` and label ``name()``. Stripping the normalized
+    ``_<name>`` suffix from the id yields exactly the stem, whatever root the baseline
+    used. We take the first symbol per file; all symbols in a file share the stem.
+    """
+    from graphify.ids import normalize_id
+
+    out: dict[Path, str] = {}
+    for n in all_nodes:
+        if not isinstance(n, dict):
+            continue
+        sf = n.get("source_file")
+        nid = n.get("id")
+        label = n.get("label")
+        if not sf or not nid or not label:
+            continue
+        p = Path(str(sf))
+        if p.suffix.lower() not in _CPP_ANY_SUFFIXES:
+            continue
+        try:
+            key = p.resolve()
+        except Exception:
+            continue
+        if key in out:
+            continue  # first symbol per file suffices
+        # Free function / method label is "name()" (possibly ".name()").
+        if not (isinstance(label, str) and label.endswith("()")):
+            continue
+        name = label[:-2].lstrip(".")
+        if not name:
+            continue
+        suffix = "_" + normalize_id(name)
+        sid = str(nid)
+        if sid.endswith(suffix):
+            stem = sid[: -len(suffix)]
+            out[key] = stem
+            # Extension-dropped alias so a header declaration resolves to the same
+            # stem as its sibling source definition (baseline collapses Foo.h/Foo.c).
+            out.setdefault(key.with_suffix(""), stem)
+    return out
+
+
+def _baseline_file_node_ids(all_nodes: list[dict]) -> dict[Path, str]:
+    """Map resolved abs source path -> baseline FILE-NODE id (label == basename)."""
+    out: dict[Path, str] = {}
+    for n in all_nodes:
+        if not isinstance(n, dict):
+            continue
+        sf = n.get("source_file")
+        nid = n.get("id")
+        if not sf or not nid or n.get("label") != Path(str(sf)).name:
+            continue
+        p = Path(str(sf))
+        if p.suffix.lower() not in _CPP_ANY_SUFFIXES:
+            continue
+        try:
+            out[p.resolve()] = str(nid)
+        except Exception:
+            continue
+    return out
+
+
+def _collect_cpp_files(all_nodes: list[dict]) -> tuple[list[Path], Path]:
+    """Return (unique C/C++ file paths, inferred scan root) from baseline nodes.
+
+    At resolver time source_file is absolute; we take the set of C/C++ source files
+    and infer the root as their longest common directory prefix (matching how
+    extract() itself infers the cache root).
+    """
+    files: set[Path] = set()
+    for n in all_nodes:
+        if not isinstance(n, dict):
+            continue
+        sf = n.get("source_file")
+        if not sf:
+            continue
+        p = Path(str(sf))
+        if p.suffix.lower() in _CPP_ANY_SUFFIXES and p.is_absolute() and p.is_file():
+            files.add(p.resolve())
+
+    if not files:
+        return [], Path(".")
+
+    root = _common_root(files)
+    return sorted(files), root
+
+
+def _common_root(files: set[Path]) -> Path:
+    """Longest common directory prefix of the given files."""
+    parts_lists = [list(f.parts) for f in files]
+    common: list[str] = []
+    for tup in zip(*parts_lists):
+        if len(set(tup)) == 1:
+            common.append(tup[0])
+        else:
+            break
+    if not common:
+        return Path(next(iter(files)).anchor or ".")
+    root = Path(*common)
+    # If the common prefix is a file (single-file corpus), use its parent.
+    return root if root.is_dir() else root.parent
