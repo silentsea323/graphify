@@ -49,13 +49,23 @@ def merge_into_graph(
     # 1. Symbol nodes: add missing, enrich existing with module tag. Module comes
     # from id_to_module (definition-owned), NOT the per-symbol declaration module, so
     # a header-declared symbol is tagged with the module that actually defines it.
+    #
+    # Canonicalize by USR first: the same symbol is seen once per TU that includes
+    # its header, and with an include/ + src/ split the declaration file and the
+    # definition file have DIFFERENT stems (``_file_stem`` only unifies foo.h/foo.c in
+    # the same dir). Clang gives every occurrence the same USR, so we fold each
+    # symbol onto the node id its USR resolves to (the definition's, preferred by
+    # build_symbol_index) — collapsing the cross-directory / cross-project duplicates
+    # that stem-alignment alone can't. Only when a USR has no definition anywhere do
+    # we keep the symbol's own id.
     for res in results:
         for s in res.symbols:
-            sym_module = id_to_module.get(s.node_id, s.module)
-            if s.node_id in existing_ids:
+            canonical_id = usr_to_id.get(s.usr, s.node_id) if s.usr else s.node_id
+            sym_module = id_to_module.get(canonical_id) or id_to_module.get(s.node_id) or s.module
+            if canonical_id in existing_ids:
                 # Enrich: stamp module for cross-DLL grouping without disturbing the
                 # baseline node's label/source_file.
-                n = node_by_id.get(s.node_id)
+                n = node_by_id.get(canonical_id)
                 if n is not None and sym_module:
                     meta = n.setdefault("metadata", {})
                     if isinstance(meta, dict) and not meta.get("module"):
@@ -63,9 +73,9 @@ def merge_into_graph(
                         enriched += 1
                 continue
             # New node the tree-sitter baseline missed (macro-generated defs, or a
-            # symbol only clang's preprocessed view sees).
+            # symbol only clang's preprocessed view sees). Use the canonical id.
             new_node = {
-                "id": s.node_id,
+                "id": canonical_id,
                 "label": s.label,
                 "file_type": "code",
                 "source_file": s.source_file,
@@ -75,8 +85,8 @@ def merge_into_graph(
             if sym_module:
                 new_node["metadata"] = {"module": sym_module}
             all_nodes.append(new_node)
-            node_by_id[s.node_id] = new_node
-            existing_ids.add(s.node_id)
+            node_by_id[canonical_id] = new_node
+            existing_ids.add(canonical_id)
             added_nodes += 1
             # contains/method edge to its parent, if the parent node exists.
             if s.parent_id and s.parent_id in existing_ids:
