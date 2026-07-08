@@ -17,6 +17,7 @@ Any failure raises out to ``resolver.resolve_cpp_deep`` which keeps the baseline
 """
 from __future__ import annotations
 
+import json as _json
 import logging
 import os
 import time
@@ -27,6 +28,46 @@ _LOG = logging.getLogger(__name__)
 
 _CPP_TU_SUFFIXES = {".c", ".cpp", ".cc", ".cxx", ".cu"}
 _CPP_ANY_SUFFIXES = _CPP_TU_SUFFIXES | {".h", ".hpp", ".hh", ".hxx", ".cuh"}
+
+
+def _status_file() -> Path | None:
+    """Locate the graphify output directory for the progress status file.
+
+    Reads ``GRAPHIFY_OUT`` (the CLI --out flag) then falls back to
+    ``graphify-out/`` in the current directory. Returns the path to the status
+    JSON that external tools/monitoring can poll.
+    """
+    env = os.environ.get("GRAPHIFY_OUT", "").strip()
+    base = Path(env) if env else Path("graphify-out")
+    base.mkdir(parents=True, exist_ok=True)
+    return base / ".cpp_deep_status.json"
+
+
+def _write_status(phase: str, total: int, completed: int, current: str,
+                  elapsed_s: float, workers: int, avg_s_per_tu: float = 0.0) -> None:
+    """Atomically write a progress status file. Fails silently on any error."""
+    try:
+        sf = _status_file()
+        if sf is None:
+            return
+        est = 0.0
+        if completed > 0 and avg_s_per_tu > 0:
+            est = (total - completed) * avg_s_per_tu
+        payload = _json.dumps({
+            "phase": phase,
+            "total": total,
+            "completed": completed,
+            "current": current,
+            "elapsed_s": round(elapsed_s, 1),
+            "workers": workers,
+            "avg_s_per_tu": round(avg_s_per_tu, 2),
+            "est_remaining_s": round(est, 1),
+        }, ensure_ascii=False)
+        tmp = sf.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(sf)
+    except Exception:
+        pass  # status file is best-effort; never block the parse on it
 
 
 def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict]) -> None:
@@ -72,8 +113,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     # libclang parse is I/O-bound native code (.parse calls release the GIL), so
     # ThreadPoolExecutor gives near-linear speedup. Default to min(cpu_count, 4)
     # since too many concurrent parses can thrash memory on header-heavy projects.
-    # Honour GRAPHIFY_MAX_WORKERS if set.
-    max_w = int(os.environ.get("GRAPHIFY_MAX_WORKERS", "0") or "0")
+    # Honour GRAPHIFY_CPP_WORKERS (--cpp-workers flag) if set.
+    max_w = int(os.environ.get("GRAPHIFY_CPP_WORKERS", "0") or "0")
     if max_w <= 0:
         cpu = os.cpu_count() or 1
         max_w = min(cpu, 4)
@@ -87,9 +128,23 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         elapsed = time.perf_counter() - t0
         return unit, res, elapsed
 
+    def _log_progress(done_count: int, current: str, elapsed: float) -> None:
+        """Log one progress line + update the external status file."""
+        total = len(units)
+        avg = (time.perf_counter() - started) / max(done_count, 1)
+        if done_count % max(total // 20, 5) == 0 or elapsed > 30:
+            _LOG.info(
+                "cpp-deep: [%d/%d] %s (%.1fs)%s",
+                done_count, total, current, elapsed,
+                " - SLOW" if elapsed > 30 else "",
+            )
+        _write_status("parsing", total, done_count, current,
+                      time.perf_counter() - started, workers, avg)
+
     results = []
     parse_errors = 0
     started = time.perf_counter()
+    _write_status("parsing", len(units), 0, "", 0, workers)
 
     if workers > 1 and len(units) > 1:
         _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
@@ -102,12 +157,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                 idx = future_to_idx[future]
                 results.append((idx, res))
                 done_count += 1
-                if done_count % max(len(units) // 20, 5) == 0 or elapsed > 30:
-                    _LOG.info(
-                        "cpp-deep: [%d/%d] %s (%.1fs)%s",
-                        done_count, len(units), unit.path.name, elapsed,
-                        " - SLOW" if elapsed > 30 else "",
-                    )
+                _log_progress(done_count, unit.path.name, elapsed)
                 if res.diagnostics:
                     parse_errors += 1
         # Restore deterministic TU order.
@@ -117,12 +167,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         for i, unit in enumerate(units):
             _, res, elapsed = _parse_unit(unit)
             results.append(res)
-            if (i + 1) % max(len(units) // 20, 5) == 0:
-                _LOG.info(
-                    "cpp-deep: [%d/%d] %s (%.1fs)%s",
-                    i + 1, len(units), unit.path.name, elapsed,
-                    " - SLOW" if elapsed > 30 else "",
-                )
+            _log_progress(i + 1, unit.path.name, elapsed)
             if res.diagnostics:
                 parse_errors += 1
 
@@ -132,12 +177,25 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         len(units), total_elapsed,
         total_elapsed / max(len(units), 1), parse_errors,
     )
+    _write_status("parsing_done", len(units), len(units), "",
+                  total_elapsed, workers,
+                  total_elapsed / max(len(units), 1))
 
+    _write_status("merging", len(units), len(units), "",
+                  time.perf_counter() - started, workers,
+                  total_elapsed / max(len(units), 1))
     stats = merge_into_graph(results, all_nodes, all_edges)
     _LOG.info(
         "cpp-deep merge: %s",
         stats,
     )
+    # Clean up the status file so completed runs don't leave stale progress.
+    try:
+        sf = _status_file()
+        if sf is not None and sf.exists():
+            sf.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _baseline_file_ids(all_nodes: list[dict]) -> dict[Path, str]:

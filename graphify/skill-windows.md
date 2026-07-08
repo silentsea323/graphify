@@ -18,6 +18,7 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify <path> --mode deep                          # thorough extraction, richer INFERRED edges
 /graphify <path> --cpp-deep                           # C/C++: libclang macro expansion + cross-DLL call chains (needs 'graphifyy[cpp]')
 /graphify <path> --cpp-deep --compile-db <path>       # point cpp-deep at a compile_commands.json (else inferred from .vcxproj/.sln)
+/graphify <path> --cpp-deep --cpp-workers 8           # parse with 8 libclang threads (default: 4)
 /graphify <path> --update                             # incremental - re-extract only new/changed files
 /graphify <path> --directed                            # build directed graph (preserves edge direction: source→target)
 /graphify <path> --whisper-model medium                # use a larger Whisper model for better transcription accuracy

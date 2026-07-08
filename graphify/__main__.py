@@ -4456,7 +4456,8 @@ def main() -> None:
                 "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama] "
                 "[--model M] [--mode deep] [--out DIR] [--google-workspace] [--no-cluster] "
                 "[--max-workers N] [--token-budget N] [--max-concurrency N] "
-                "[--api-timeout S] [--postgres DSN] [--cargo] [--cpp-deep] [--compile-db PATH] [--timing]",
+                "[--api-timeout S] [--postgres DSN] [--cargo] "
+                "[--cpp-deep] [--compile-db PATH] [--cpp-workers N] [--timing]",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -4478,6 +4479,7 @@ def main() -> None:
         cli_postgres_dsn: str | None = None
         cli_cargo: bool = False
         cli_cpp_deep: bool = False
+        cli_cpp_workers: int | None = None
         cli_compile_db: str | None = None
         no_cluster = False
         dedup_llm = False
@@ -4584,6 +4586,10 @@ def main() -> None:
                 i += 1
             elif a == "--cpp-deep":
                 cli_cpp_deep = True; i += 1
+            elif a == "--cpp-workers" and i + 1 < len(args):
+                cli_cpp_workers = _parse_int("--cpp-workers", args[i + 1]); i += 2
+            elif a.startswith("--cpp-workers="):
+                cli_cpp_workers = _parse_int("--cpp-workers", a.split("=", 1)[1]); i += 1
             elif a == "--compile-db" and i + 1 < len(args):
                 cli_compile_db = args[i + 1]; i += 2
             elif a.startswith("--compile-db="):
@@ -4617,6 +4623,8 @@ def main() -> None:
             os.environ["GRAPHIFY_CPP_DEEP"] = "1"
             if cli_compile_db:
                 os.environ["GRAPHIFY_CPP_COMPILE_DB"] = cli_compile_db
+            if cli_cpp_workers is not None and cli_cpp_workers > 0:
+                os.environ["GRAPHIFY_CPP_WORKERS"] = str(cli_cpp_workers)
             from graphify.cpp_deep import libclang_status as _cpp_status
             _ok, _detail = _cpp_status()
             if _ok:
