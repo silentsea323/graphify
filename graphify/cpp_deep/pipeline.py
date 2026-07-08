@@ -9,7 +9,7 @@ reconstruct the C/C++ translation-unit set and the scan root from the baseline n
 Flow:
   1. Collect C/C++ source files + infer the scan root from baseline node source_files.
   2. compile_db: obtain per-TU compile flags + owning module.
-  3. clang_index: parse each TU into symbol/call/macro records.
+  3. clang_index: parse each TU into symbol/call/macro records (PARALLEL).
   4. merge: fold records into all_nodes/all_edges (dedup by aligned id, add precise
      EXTRACTED cross-module calls, prune superseded INFERRED calls, add macro nodes).
 
@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -49,6 +51,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         _LOG.warning("cpp-deep: no compile units resolved; keeping tree-sitter baseline")
         return
 
+    _LOG.info("cpp-deep: %d translation units to parse", len(units))
+
     # Map resolved abs source path -> baseline SYMBOL STEM (for symbol ids) and ->
     # baseline FILE-NODE id (for `contains` parents), so cpp_deep ids key off exactly
     # what the tree-sitter baseline produced — the header-dedup correctness hinge,
@@ -58,30 +62,81 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
 
     def _stem_of(abs_path: Path) -> str:
         rp = abs_path.resolve()
-        # Exact file first, then the extension-dropped sibling key: the baseline
-        # collapses Foo.h and Foo.c to one `_file_stem`, so a declaration in a header
-        # must resolve to the SAME stem as its definition in the sibling source
-        # (which is where the baseline symbol node actually lives). Without this a
-        # header-declared symbol falls back to a relativized stem and splits off.
         return stem_map.get(rp) or stem_map.get(rp.with_suffix("")) or ""
 
     def _file_id_of(abs_path: Path) -> str:
         rp = abs_path.resolve()
         return file_id_map.get(rp, "")
 
+    # ── parallel libclang parse ──────────────────────────────────────────
+    # libclang parse is I/O-bound native code (.parse calls release the GIL), so
+    # ThreadPoolExecutor gives near-linear speedup. Default to min(cpu_count, 4)
+    # since too many concurrent parses can thrash memory on header-heavy projects.
+    # Honour GRAPHIFY_MAX_WORKERS if set.
+    max_w = int(os.environ.get("GRAPHIFY_MAX_WORKERS", "0") or "0")
+    if max_w <= 0:
+        cpu = os.cpu_count() or 1
+        max_w = min(cpu, 4)
+    workers = min(max_w, len(units))
+
+    def _parse_unit(unit):
+        """Worker: parse one TU, return (unit, result) so the caller can preserve
+        the original tuple ordering for deterministic output."""
+        t0 = time.perf_counter()
+        res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
+        elapsed = time.perf_counter() - t0
+        return unit, res, elapsed
+
     results = []
     parse_errors = 0
-    for unit in units:
-        res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
-        if res.diagnostics:
-            parse_errors += 1
-            _LOG.debug("cpp-deep: %s diagnostics: %s", unit.path.name, res.diagnostics[:3])
-        results.append(res)
+    started = time.perf_counter()
+
+    if workers > 1 and len(units) > 1:
+        _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
+        # Submit all at once, collect as they finish.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_to_idx = {pool.submit(_parse_unit, u): i for i, u in enumerate(units)}
+            done_count = 0
+            for future in as_completed(future_to_idx):
+                unit, res, elapsed = future.result()
+                idx = future_to_idx[future]
+                results.append((idx, res))
+                done_count += 1
+                if done_count % max(len(units) // 20, 5) == 0 or elapsed > 30:
+                    _LOG.info(
+                        "cpp-deep: [%d/%d] %s (%.1fs)%s",
+                        done_count, len(units), unit.path.name, elapsed,
+                        " - SLOW" if elapsed > 30 else "",
+                    )
+                if res.diagnostics:
+                    parse_errors += 1
+        # Restore deterministic TU order.
+        results = [r for _, r in sorted(results, key=lambda x: x[0])]
+    else:
+        _LOG.info("cpp-deep: parsing %d TUs sequentially (single worker)", len(units))
+        for i, unit in enumerate(units):
+            _, res, elapsed = _parse_unit(unit)
+            results.append(res)
+            if (i + 1) % max(len(units) // 20, 5) == 0:
+                _LOG.info(
+                    "cpp-deep: [%d/%d] %s (%.1fs)%s",
+                    i + 1, len(units), unit.path.name, elapsed,
+                    " - SLOW" if elapsed > 30 else "",
+                )
+            if res.diagnostics:
+                parse_errors += 1
+
+    total_elapsed = time.perf_counter() - started
+    _LOG.info(
+        "cpp-deep: parsed %d TUs in %.1fs (%.1f s/TU avg, %d with diagnostics)",
+        len(units), total_elapsed,
+        total_elapsed / max(len(units), 1), parse_errors,
+    )
 
     stats = merge_into_graph(results, all_nodes, all_edges)
     _LOG.info(
-        "cpp-deep complete: %d TUs (%d with diagnostics), %s",
-        len(units), parse_errors, stats,
+        "cpp-deep merge: %s",
+        stats,
     )
 
 

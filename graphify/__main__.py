@@ -3,6 +3,7 @@
 from __future__ import annotations
 import functools
 import json
+import logging
 import os
 import platform
 import re
@@ -4620,6 +4621,18 @@ def main() -> None:
             _ok, _detail = _cpp_status()
             if _ok:
                 print(f"[graphify extract] cpp-deep enabled ({_detail})")
+                # Enable progress logs from the cpp_deep pipeline.
+                # Python's default log level is WARNING — without this all INFO
+                # progress lines (TU count, per-file timing, parse summary) are
+                # silently dropped and the user sees nothing for hours.
+                _hdlr = logging.StreamHandler(sys.stderr)
+                _hdlr.setFormatter(logging.Formatter(
+                    "[graphify cpp-deep] %(message)s"
+                ))
+                _log = logging.getLogger("graphify.cpp_deep")
+                _log.setLevel(logging.INFO)
+                _log.addHandler(_hdlr)
+                _log.propagate = False
             else:
                 print(
                     f"[graphify extract] cpp-deep requested but libclang unavailable "

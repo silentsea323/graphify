@@ -16,6 +16,8 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify https://github.com/<owner>/<repo> --branch <branch>  # clone a specific branch
 /graphify <url1> <url2> ...                           # clone multiple repos, build each, merge into one cross-repo graph
 /graphify <path> --mode deep                          # thorough extraction, richer INFERRED edges
+/graphify <path> --cpp-deep                           # C/C++: libclang macro expansion + cross-DLL call chains (needs 'graphifyy[cpp]')
+/graphify <path> --cpp-deep --compile-db <path>       # point cpp-deep at a compile_commands.json (else inferred from .vcxproj/.sln)
 /graphify <path> --update                             # incremental - re-extract only new/changed files
 /graphify <path> --directed                            # build directed graph (preserves edge direction: source→target)
 /graphify <path> --whisper-model medium                # use a larger Whisper model for better transcription accuracy
