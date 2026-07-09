@@ -155,11 +155,16 @@ def _args_from_entry(entry: dict, directory: Path) -> list[str]:
 
 
 def _split_command(command: str) -> list[str]:
-    try:
-        return shlex.split(command.strip(), posix=False)
-    except ValueError:
-        # Malformed quoting — fall back to simple whitespace split.
-        return [tok for tok in re.split(r"\s+", command.strip()) if tok]
+    # shlex handles POSIX quoting perfectly but Windows command-line quoting
+    # follows different rules (MSVC runtime parsing). Use shlex on POSIX,
+    # fall back to the simple regex split on Windows or for malformed input.
+    import sys
+    if sys.platform != "win32":
+        try:
+            return shlex.split(command.strip())
+        except ValueError:
+            pass
+    return [tok for tok in re.split(r"\s+", command.strip()) if tok]
 
 
 def _filter_clang_args(raw: list[str], directory: Path) -> list[str]:
