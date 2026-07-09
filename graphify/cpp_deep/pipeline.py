@@ -123,27 +123,30 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
 
     def _parse_and_cache(unit):
         """Worker: parse one TU, write its result to disk cache, return metadata only.
-        The TUResult is written to ``clang_cache/<hash>.json`` and the native TU is
-        immediately disposed — the calling thread never holds the full AST records
-        in memory."""
-        from graphify.cpp_deep.cache import write as _cache_write
+        Skips the expensive libclang parse if a valid cache file already exists (crash
+        recovery / re-run)."""
+        from graphify.cpp_deep.cache import exists as _cache_exists, write as _cache_write
         t0 = time.perf_counter()
+        if _cache_exists(str(unit.path), unit.args):
+            elapsed = 0.0  # cached — no parse cost
+            diags: list[str] = []
+            return unit, diags, elapsed, True
         res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
         elapsed = time.perf_counter() - t0
         _cache_write(res, unit.args)
-        return unit, res.diagnostics, elapsed
+        return unit, res.diagnostics, elapsed, False
 
     _GC_INTERVAL = 20  # force GC every N TUs to reclaim disposed libclang native memory
 
-    def _log_progress(done_count: int, current: str, elapsed: float) -> None:
+    def _log_progress(done_count: int, current: str, elapsed: float, cached: bool = False) -> None:
         """Log one progress line + update the external status file."""
         total = len(units)
         avg = (time.perf_counter() - started) / max(done_count, 1)
         if done_count % max(total // 20, 5) == 0 or elapsed > 30:
+            tag = " (cached)" if cached else (" - SLOW" if elapsed > 30 else "")
             _LOG.info(
                 "cpp-deep: [%d/%d] %s (%.1fs)%s",
-                done_count, total, current, elapsed,
-                " - SLOW" if elapsed > 30 else "",
+                done_count, total, current, elapsed, tag,
             )
         _write_status("parsing", total, done_count, current,
                       time.perf_counter() - started, workers, avg)
@@ -158,6 +161,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             gc.collect()
 
     parse_errors = 0
+    cache_hits = 0
     started = time.perf_counter()
     _write_status("parsing", len(units), 0, "", 0, workers)
 
@@ -167,9 +171,11 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             future_to_idx = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
             done_count = 0
             for future in as_completed(future_to_idx):
-                unit, diags, elapsed = future.result()
+                unit, diags, elapsed, cached = future.result()
                 done_count += 1
-                _log_progress(done_count, unit.path.name, elapsed)
+                if cached:
+                    cache_hits += 1
+                _log_progress(done_count, unit.path.name, elapsed, cached=cached)
                 if diags:
                     parse_errors += 1
                 if done_count % _GC_INTERVAL == 0:
@@ -178,19 +184,24 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     else:
         _LOG.info("cpp-deep: parsing %d TUs sequentially (single worker)", len(units))
         for i, unit in enumerate(units):
-            unit, diags, elapsed = _parse_and_cache(unit)
-            _log_progress(i + 1, unit.path.name, elapsed)
+            unit, diags, elapsed, cached = _parse_and_cache(unit)
+            if cached:
+                cache_hits += 1
+            _log_progress(i + 1, unit.path.name, elapsed, cached=cached)
             if diags:
                 parse_errors += 1
             if (i + 1) % _GC_INTERVAL == 0:
                 _maybe_gc(force=True)
         _maybe_gc(force=True)
 
+    fresh = len(units) - cache_hits
     total_elapsed = time.perf_counter() - started
     _LOG.info(
-        "cpp-deep: parsed %d TUs in %.1fs (%.1f s/TU avg, %d with diagnostics)",
-        len(units), total_elapsed,
-        total_elapsed / max(len(units), 1), parse_errors,
+        "cpp-deep: %d/%d TUs parsed (fresh), %d cached, %.1fs total (%.1f s/TU avg, %d with diagnostics)",
+        fresh, len(units), cache_hits,
+        total_elapsed,
+        total_elapsed / max(fresh, 1) if fresh else 0.0,
+        parse_errors,
     )
     _write_status("parsing_done", len(units), len(units), "",
                   total_elapsed, workers,
