@@ -79,18 +79,23 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
 
     cpp_files, root = _collect_cpp_files(all_nodes)
     if not cpp_files:
-        _LOG.debug("cpp-deep: no C/C++ source files found in baseline; nothing to do")
+        _LOG.info("cpp-deep: no C/C++ source files found in baseline; nothing to do")
+        _write_status("skipped", 0, 0, "no C/C++ source files in corpus", 0, 0, 0)
         return
 
     tu_files = [p for p in cpp_files if p.suffix.lower() in _CPP_TU_SUFFIXES]
     if not tu_files:
-        _LOG.debug("cpp-deep: only headers present, no translation units to parse")
+        _LOG.info("cpp-deep: only headers present (%d header files), no translation units to parse",
+                  len(cpp_files))
+        _write_status("skipped", 0, 0, "only headers, no .c/.cpp files", 0, 0, 0)
         return
 
     compile_db = os.environ.get("GRAPHIFY_CPP_COMPILE_DB", "").strip() or None
     units = obtain_compile_units(tu_files, root, compile_db=compile_db)
     if not units:
-        _LOG.warning("cpp-deep: no compile units resolved; keeping tree-sitter baseline")
+        _LOG.warning("cpp-deep: no compile units resolved (%d C/C++ files found); keeping tree-sitter baseline",
+                     len(tu_files))
+        _write_status("skipped", len(tu_files), 0, "no compile units resolved", 0, 0, 0)
         return
 
     _LOG.info("cpp-deep: %d translation units to parse", len(units))
