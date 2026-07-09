@@ -216,6 +216,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
 
     def _log_progress(done_count: int, current: str, elapsed: float, cached: bool = False) -> None:
         """Log one progress line + update the external status file."""
+        nonlocal last_current
         total = len(units)
         avg = (time.perf_counter() - started) / max(done_count, 1)
         if done_count % max(total // 20, 5) == 0 or elapsed > 30:
@@ -226,6 +227,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             )
         _write_status("parsing", total, done_count, current,
                       time.perf_counter() - started, workers, avg)
+        last_current = current
 
     def _maybe_gc() -> None:
         """Force a full GC cycle. libclang native TU memory is held via ctypes
@@ -236,6 +238,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     cache_hits = 0
     started = time.perf_counter()
     last_heartbeat = started
+    last_current = ""
     _HEARTBEAT_INTERVAL = 60.0  # emit a heartbeat every N seconds when idle
     _write_status("parsing", len(units), 0, "", 0, workers)
 
@@ -248,7 +251,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         elapsed = now - started
         total = len(units)
         avg = elapsed / max(done_count, 1)
-        _write_status("parsing", total, done_count, "...",
+        current = (last_current + " (hb)") if last_current else "..."
+        _write_status("parsing", total, done_count, current,
                       elapsed, workers, avg, last_beat=now)
         last_heartbeat = now
 
