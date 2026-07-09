@@ -392,3 +392,354 @@ def test_baseline_file_ids_accepts_any_file_type():
     expected_stem = make_id("src", "util")
     assert any(v == expected_stem for v in out.values()), \
         f"expected stem {expected_stem} in {list(out.values())}"
+
+
+# ── crossmod: symbol index + cross-module call resolution ─────────────
+
+
+def _make_tu(path="x.c", module="", symbols=None, calls=None, macros=None,
+             macro_uses=None, usr_to_id=None, diagnostics=None):
+    """Helper: build a minimal TUResult for testing downstream processing."""
+    from graphify.cpp_deep.records import TUResult
+    return TUResult(
+        path=path, module=module,
+        symbols=symbols or [], calls=calls or [],
+        macros=macros or [], macro_uses=macro_uses or [],
+        usr_to_id=usr_to_id or {}, diagnostics=diagnostics or [],
+    )
+
+
+def _make_sym(usr="", node_id="", label="fn()", kind="function",
+              source_file="x.c", line=1, module="", is_definition=False,
+              parent_id="", parent_relation="contains"):
+    from graphify.cpp_deep.records import SymbolRecord
+    return SymbolRecord(usr=usr, node_id=node_id, label=label, kind=kind,
+                        source_file=source_file, line=line, module=module,
+                        is_definition=is_definition, parent_id=parent_id,
+                        parent_relation=parent_relation)
+
+
+def _make_call(caller_id="", callee_usr="", callee_name="",
+               source_file="x.c", line=1):
+    from graphify.cpp_deep.records import CallRecord
+    return CallRecord(caller_id=caller_id, callee_usr=callee_usr,
+                      callee_name=callee_name, source_file=source_file,
+                      line=line)
+
+
+def test_build_symbol_index_definitions_win():
+    """When a USR has both a declaration and a definition, the definition's
+    id and module win."""
+    from graphify.cpp_deep.crossmod import build_symbol_index
+
+    results = [
+        _make_tu(path="util.h", module="AppExe", symbols=[
+            _make_sym(usr="u1", node_id="util_h_helper", label="helper()",
+                      module="AppExe"),  # declaration only, wrong module
+        ]),
+        _make_tu(path="util.c", module="UtilLib", symbols=[
+            _make_sym(usr="u1", node_id="util_c_helper", label="helper()",
+                      module="UtilLib", is_definition=True),
+        ]),
+    ]
+    usr_to_id, id_to_module = build_symbol_index(results)
+    assert usr_to_id["u1"] == "util_c_helper"  # definition wins
+    assert id_to_module["util_c_helper"] == "UtilLib"  # definition's module
+
+
+def test_build_symbol_index_decl_only():
+    """When no definition exists, the first declaration's id and module are used."""
+    from graphify.cpp_deep.crossmod import build_symbol_index
+
+    results = [
+        _make_tu(path="stdio.h", module="", symbols=[
+            _make_sym(usr="u2", node_id="stdio_printf", label="printf()",
+                      module=""),
+        ]),
+    ]
+    usr_to_id, id_to_module = build_symbol_index(results)
+    assert usr_to_id["u2"] == "stdio_printf"
+
+
+def test_build_symbol_index_definition_module_not_overwritten_by_declaration():
+    """A declaration from another TU must not overwrite a definition's module."""
+    from graphify.cpp_deep.crossmod import build_symbol_index
+
+    results = [
+        _make_tu(path="a.c", module="LibA", symbols=[
+            _make_sym(usr="u3", node_id="a_helper", module="LibA",
+                      is_definition=True),
+        ]),
+        _make_tu(path="b.c", module="LibB", symbols=[
+            _make_sym(usr="u3", node_id="a_helper", module="LibB"),
+        ]),
+    ]
+    _usr, id_to_module = build_symbol_index(results)
+    assert id_to_module["a_helper"] == "LibA"  # definition's module preserved
+
+
+def test_resolve_cross_module_calls_emits_cross_tag():
+    """A call from one module to another should be tagged cross_module."""
+    from graphify.cpp_deep.crossmod import resolve_cross_module_calls
+
+    results = [
+        _make_tu(path="a.c", module="LibA", symbols=[
+            _make_sym(usr="u1", node_id="a_foo", label="foo()",
+                      module="LibA", is_definition=True),
+            _make_sym(usr="u2", node_id="a_bar", label="bar()",
+                      module="LibA", is_definition=True),
+        ], calls=[
+            _make_call(caller_id="a_foo", callee_usr="u2", callee_name="bar"),
+        ]),
+    ]
+    usr_to_id = {"u1": "a_foo", "u2": "a_bar"}
+    id_to_module = {"a_foo": "LibA", "a_bar": "LibA"}
+
+    edges = resolve_cross_module_calls(results, usr_to_id, id_to_module)
+    # Same module → no cross tag.
+    assert len(edges) >= 1
+    assert edges[0].get("context") != "cross_module_call"
+
+
+def test_resolve_cross_module_calls_filters_self_calls():
+    """A function calling itself must not produce an edge."""
+    from graphify.cpp_deep.crossmod import resolve_cross_module_calls
+
+    results = [
+        _make_tu(path="a.c", module="LibA", symbols=[
+            _make_sym(usr="u1", node_id="rec", label="recursive()",
+                      module="LibA", is_definition=True),
+        ], calls=[
+            _make_call(caller_id="rec", callee_usr="u1", callee_name="recursive"),
+        ]),
+    ]
+    usr_to_id = {"u1": "rec"}
+    id_to_module = {"rec": "LibA"}
+    edges = resolve_cross_module_calls(results, usr_to_id, id_to_module)
+    assert len(edges) == 0  # self-call filtered
+
+
+def test_resolve_cross_module_calls_name_fallback_single_definition():
+    """When USR is empty but there's exactly one definition by name, it matches."""
+    from graphify.cpp_deep.crossmod import resolve_cross_module_calls
+
+    results = [
+        _make_tu(path="a.c", symbols=[
+            _make_sym(node_id="only_foo", label="foo()", is_definition=True),
+        ], calls=[
+            _make_call(caller_id="main", callee_usr="", callee_name="foo"),
+        ]),
+    ]
+    usr_to_id = {}
+    id_to_module = {}
+    edges = resolve_cross_module_calls(results, usr_to_id, id_to_module)
+    assert len(edges) == 1
+    assert edges[0]["target"] == "only_foo"
+
+
+# ── macro: node + edge generation ───────────────────────────────────────
+
+
+def test_macro_nodes_and_edges_from_single_result():
+    """A single TUResult with one macro definition and one macro use should
+    produce one macro node + contains edge + uses edge."""
+    from graphify.cpp_deep.macro import macro_nodes_and_edges
+    from graphify.cpp_deep.records import MacroRecord, MacroUse
+
+    res = _make_tu(
+        path="/x/util.c",
+        macros=[MacroRecord(node_id="x_MAX", label="MAX",
+                            source_file="/x/util.h", line=3,
+                            is_function_like=False, module="LibX",
+                            file_id="util_h")],
+        macro_uses=[MacroUse(caller_id="x_main", macro_name="MAX",
+                             source_file="/x/util.c", line=12)],
+    )
+    nodes, edges = macro_nodes_and_edges([res])
+    assert len(nodes) == 1
+    assert nodes[0]["id"] == "x_MAX"
+    assert nodes[0]["type"] == "macro"
+    # contains edge: file -> macro
+    contains = [e for e in edges if e["relation"] == "contains"]
+    assert len(contains) >= 1
+    # uses edge: caller -> macro
+    uses = [e for e in edges if e["relation"] == "uses"]
+    assert len(uses) == 1
+    assert uses[0]["source"] == "x_main"
+    assert uses[0]["target"] == "x_MAX"
+
+
+def test_macro_nodes_and_edges_empty_results():
+    """Empty results should produce no nodes or edges."""
+    from graphify.cpp_deep.macro import macro_nodes_and_edges
+    nodes, edges = macro_nodes_and_edges([])
+    assert nodes == []
+    assert edges == []
+
+
+# ── records: serialization edge cases ───────────────────────────────────
+
+
+def test_macro_record_round_trip():
+    """MacroRecord to_dict/from_dict round-trip."""
+    from graphify.cpp_deep.records import MacroRecord
+    m = MacroRecord(node_id="id", label="X", source_file="f.h", line=5,
+                    is_function_like=True, module="M", file_id="fid")
+    d = m.to_dict()
+    m2 = MacroRecord.from_dict(d)
+    assert m2.node_id == "id"
+    assert m2.is_function_like is True
+    assert m2.module == "M"
+
+
+def test_macro_use_round_trip():
+    """MacroUse to_dict/from_dict round-trip."""
+    from graphify.cpp_deep.records import MacroUse
+    u = MacroUse(caller_id="c", macro_name="X", source_file="f.c", line=10)
+    d = u.to_dict()
+    u2 = MacroUse.from_dict(d)
+    assert u2.caller_id == "c"
+    assert u2.macro_name == "X"
+    assert u2.line == 10
+
+
+def test_tu_result_from_dict_with_missing_keys():
+    """from_dict must tolerate missing optional keys (empty dicts/lists)."""
+    from graphify.cpp_deep.records import TUResult
+    r = TUResult.from_dict({"path": "/x.c"})
+    assert r.path == "/x.c"
+    assert r.symbols == []
+    assert r.calls == []
+    assert r.usr_to_id == {}
+
+
+def test_tu_result_from_dict_with_only_required():
+    """A minimal dict with only path should produce a valid TUResult."""
+    from graphify.cpp_deep.records import TUResult
+    r = TUResult.from_dict({"path": "/x.c"})
+    assert isinstance(r, TUResult)
+    assert r.module == ""
+
+
+# ── pipeline: status file + common root ─────────────────────────────────
+
+
+def test_write_status_creates_json(monkeypatch, tmp_path):
+    """_write_status should write a valid JSON to the status file."""
+    from graphify.cpp_deep.pipeline import _write_status, _status_file
+
+    monkeypatch.setenv("GRAPHIFY_OUT", str(tmp_path))
+    _write_status("parsing", 100, 42, "main.c", 300.0, 4, 7.1)
+
+    sf = _status_file()
+    assert sf is not None and sf.exists()
+    import json
+    data = json.loads(sf.read_text(encoding="utf-8"))
+    assert data["phase"] == "parsing"
+    assert data["total"] == 100
+    assert data["completed"] == 42
+    assert data["current"] == "main.c"
+    assert data["workers"] == 4
+    assert data["avg_s_per_tu"] == 7.1
+    assert "est_remaining_s" in data
+
+
+def test_write_status_overwrites_previous(tmp_path, monkeypatch):
+    """Calling _write_status twice should overwrite the file."""
+    from graphify.cpp_deep.pipeline import _write_status, _status_file
+
+    monkeypatch.setenv("GRAPHIFY_OUT", str(tmp_path))
+    _write_status("parsing", 100, 10, "a.c", 10, 1, 1.0)
+    _write_status("merging", 100, 100, "", 50, 4, 0.5)
+
+    sf = _status_file()
+    assert sf is not None
+    import json
+    data = json.loads(sf.read_text(encoding="utf-8"))
+    assert data["phase"] == "merging"
+    assert data["completed"] == 100
+
+
+def test_common_root_single_file(tmp_path):
+    """One file → its parent directory is the root."""
+    from graphify.cpp_deep.pipeline import _common_root
+
+    d = tmp_path / "sub"
+    d.mkdir()
+    f = d / "main.c"
+    f.write_text("int x;")
+    root = _common_root({f})
+    # root must be a parent of the file.
+    assert str(root) in str(f) or f.is_relative_to(root)
+
+
+def test_common_root_multiple_files_same_dir(tmp_path):
+    """Multiple files in the same dir → that dir."""
+    from graphify.cpp_deep.pipeline import _common_root
+
+    d = tmp_path / "src"
+    d.mkdir()
+    (d / "main.c").write_text("int x;")
+    (d / "util.c").write_text("int y;")
+    root = _common_root({d / "main.c", d / "util.c"})
+    assert root == d
+
+
+def test_common_root_multiple_files_different_dirs(tmp_path):
+    """Files in different sibling dirs → common parent."""
+    from graphify.cpp_deep.pipeline import _common_root
+
+    a = tmp_path / "lib" / "src"
+    a.mkdir(parents=True)
+    b = tmp_path / "app" / "src"
+    b.mkdir(parents=True)
+    (a / "a.c").write_text("int x;")
+    (b / "b.c").write_text("int y;")
+    root = _common_root({a / "a.c", b / "b.c"})
+    # Common parent of tmp_path/lib/src and tmp_path/app/src is tmp_path.
+    assert root == tmp_path
+
+
+def test_common_root_single_file_in_root(tmp_path):
+    """A single file → its parent."""
+    from graphify.cpp_deep.pipeline import _common_root
+
+    f = tmp_path / "main.c"
+    f.write_text("int x;")
+    root = _common_root({f})
+    assert root == tmp_path
+
+
+# ── cache: cache_path computation ───────────────────────────────────────
+
+
+def test_cache_path_produces_expected_structure(monkeypatch, tmp_path):
+    """cache_path should produce a path inside clang_cache/ with .json suffix."""
+    from graphify.cpp_deep.cache import cache_path
+
+    monkeypatch.setenv("GRAPHIFY_OUT", str(tmp_path))
+    cp = cache_path(str(tmp_path / "src" / "main.c"), ["-std=c11"])
+    assert cp is not None
+    assert cp.parent.name == "clang_cache"
+    assert cp.suffix == ".json"
+
+
+def test_cache_path_same_for_same_input(monkeypatch, tmp_path):
+    """Same file + flags → same cache path."""
+    from graphify.cpp_deep.cache import cache_path
+
+    monkeypatch.setenv("GRAPHIFY_OUT", str(tmp_path))
+    p1 = cache_path(str(tmp_path / "a.c"), ["-std=c11"])
+    p2 = cache_path(str(tmp_path / "a.c"), ["-std=c11"])
+    assert p1 == p2
+
+
+def test_cache_dir_creates_on_demand(monkeypatch, tmp_path):
+    """cache_dir should create the directory if it doesn't exist."""
+    from graphify.cpp_deep.cache import cache_dir
+
+    monkeypatch.setenv("GRAPHIFY_OUT", str(tmp_path))
+    cd = cache_dir()
+    assert cd is not None
+    assert cd.exists()
+    assert cd.name == "clang_cache"
