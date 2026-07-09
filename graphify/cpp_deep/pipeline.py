@@ -23,11 +23,7 @@ import logging
 import os
 import sys
 import time
-from concurrent.futures import (
-    ThreadPoolExecutor,
-    TimeoutError as FutureTimeoutError,
-    wait,
-)
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -37,12 +33,7 @@ _CPP_ANY_SUFFIXES = _CPP_TU_SUFFIXES | {".h", ".hpp", ".hh", ".hxx", ".cuh"}
 
 
 def _status_file() -> Path | None:
-    """Locate the graphify output directory for the progress status file.
-
-    Reads ``GRAPHIFY_OUT`` (the CLI --out flag) then falls back to
-    ``graphify-out/`` in the current directory. Returns the path to the status
-    JSON that external tools/monitoring can poll.
-    """
+    """Locate the graphify output directory for the progress status file."""
     env = os.environ.get("GRAPHIFY_OUT", "").strip()
     base = Path(env) if env else Path("graphify-out")
     base.mkdir(parents=True, exist_ok=True)
@@ -50,8 +41,7 @@ def _status_file() -> Path | None:
 
 
 def _write_status(phase: str, total: int, completed: int, current: str,
-                  elapsed_s: float, workers: int, avg_s_per_tu: float = 0.0,
-                  last_beat: float = 0.0) -> None:
+                  elapsed_s: float, workers: int, avg_s_per_tu: float = 0.0) -> None:
     """Atomically write a progress status file. Fails silently on any error."""
     try:
         sf = _status_file()
@@ -69,7 +59,6 @@ def _write_status(phase: str, total: int, completed: int, current: str,
             "workers": workers,
             "avg_s_per_tu": round(avg_s_per_tu, 2),
             "est_remaining_s": round(est, 1),
-            "last_heartbeat": round(last_beat, 1) if last_beat else round(elapsed_s, 1),
         }, ensure_ascii=False)
         tmp = sf.with_suffix(".tmp")
         tmp.write_text(payload, encoding="utf-8")
@@ -82,13 +71,11 @@ def _ensure_logging() -> None:
     """Guarantee that cpp-deep progress messages reach a log file and stderr.
 
     Python's root logger defaults to WARNING — all INFO messages are silently
-    dropped without a configured handler. __main__.py may attach handlers
-    (FileHandler + StreamHandler) to the ``graphify.cpp_deep`` logger, but
-    depending on the invocation path (e.g. programmatic extract() calls) they
-    may never run. This function is called as the very first thing inside
-    run_pipeline() so progress is ALWAYS visible.
+    dropped without a configured handler. This function is called as the very
+    first thing inside run_pipeline() so progress is ALWAYS visible, regardless
+    of how graphify CLI / the skill / programmatic extract() was invoked.
 
-    It is idempotent: if handlers already exist, nothing is added.
+    Idempotent: if handlers already exist, nothing is added.
     """
     root_logger = logging.getLogger("graphify.cpp_deep")
     if root_logger.handlers:
@@ -147,7 +134,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     tu_files = [p for p in cpp_files if p.suffix.lower() in _CPP_TU_SUFFIXES]
     if not tu_files:
         _LOG.info("cpp-deep: only headers present (%d header files), no translation units to parse",
-                  len(cpp_files))
+                   len(cpp_files))
         _write_status("skipped", 0, 0, "only headers, no .c/.cpp files", 0, 0, 0)
         return
 
@@ -155,7 +142,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     units = obtain_compile_units(tu_files, root, compile_db=compile_db)
     if not units:
         _LOG.warning("cpp-deep: no compile units resolved (%d C/C++ files found); keeping tree-sitter baseline",
-                     len(tu_files))
+                      len(tu_files))
         _write_status("skipped", len(tu_files), 0, "no compile units resolved", 0, 0, 0)
         return
 
@@ -199,7 +186,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         from graphify.cpp_deep.cache import exists as _cache_exists, write as _cache_write
         t0 = time.perf_counter()
         if _cache_exists(str(unit.path), unit.args):
-            elapsed = 0.0  # cached — no parse cost
+            elapsed = 0.0
             diags: list[str] = []
             return unit, diags, elapsed, True
         res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of,
@@ -209,101 +196,38 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         return unit, res.diagnostics, elapsed, False
 
     _GC_INTERVAL = 20  # force GC every N TUs to reclaim disposed libclang native memory
-    # Per-TU timeout: after this many seconds a parse is considered hung and
-    # skipped (libclang may hang on files with incomplete compile args, e.g.
-    # protobuf-generated sources missing include paths). 0 = disabled.
-    _TU_TIMEOUT = float(os.environ.get("GRAPHIFY_CPP_TU_TIMEOUT", "600") or "600")
-
-    def _log_progress(done_count: int, current: str, elapsed: float, cached: bool = False) -> None:
-        """Log one progress line + update the external status file."""
-        nonlocal last_current
-        total = len(units)
-        avg = (time.perf_counter() - started) / max(done_count, 1)
-        if done_count % max(total // 20, 5) == 0 or elapsed > 30:
-            tag = " (cached)" if cached else (" - SLOW" if elapsed > 30 else "")
-            _LOG.info(
-                "cpp-deep: [%d/%d] %s (%.1fs)%s",
-                done_count, total, current, elapsed, tag,
-            )
-        _write_status("parsing", total, done_count, current,
-                      time.perf_counter() - started, workers, avg)
-        last_current = current
 
     def _maybe_gc() -> None:
-        """Force a full GC cycle. libclang native TU memory is held via ctypes
-        objects with __del__ that Python only finalizes on an explicit collect."""
         gc.collect()
 
     parse_errors = 0
     cache_hits = 0
     started = time.perf_counter()
-    last_heartbeat = started
-    last_current = ""
-    _HEARTBEAT_INTERVAL = 60.0  # emit a heartbeat every N seconds when idle
     _write_status("parsing", len(units), 0, "", 0, workers)
 
-    def _heartbeat(done_count: int) -> None:
-        """Update the status file with a timestamp so external monitors know the
-        process is alive even when no TU has completed recently (e.g. a single
-        header-heavy file takes minutes to parse)."""
-        nonlocal last_heartbeat
-        now = time.perf_counter()
-        elapsed = now - started
-        total = len(units)
-        avg = elapsed / max(done_count, 1)
-        current = (last_current + " (hb)") if last_current else "..."
-        _write_status("parsing", total, done_count, current,
-                      elapsed, workers, avg, last_beat=now)
-        last_heartbeat = now
-
     if workers > 1 and len(units) > 1:
-        _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel, timeout=%ss)",
-                  len(units), workers, _TU_TIMEOUT)
+        _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
+            future_to_idx = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
             done_count = 0
-            while pending:
-                # Wait for at most _HEARTBEAT_INTERVAL seconds. If nothing
-                # completes in that window, emit a heartbeat so the log file
-                # and status JSON prove the process is still alive.
-                done, pending = wait(pending, timeout=_HEARTBEAT_INTERVAL,
-                                     return_when="FIRST_COMPLETED")
-                for future in done:
-                    try:
-                        unit, diags, elapsed, cached = future.result(timeout=0)
-                    except FutureTimeoutError:
-                        # Should not happen with timeout=0 for a done future,
-                        # but handle defensively.
-                        continue
-                    done_count += 1
-                    if cached:
-                        cache_hits += 1
-                    _log_progress(done_count, unit.path.name, elapsed, cached=cached)
-                    if diags:
-                        parse_errors += 1
-                # Check for hung TUs (pending for longer than _TU_TIMEOUT).
-                # We can't cancel running threads, but we can log which files
-                # are stuck so the user knows what to exclude.
-                if pending and _TU_TIMEOUT > 0:
-                    elapsed_total = time.perf_counter() - started
-                    # Estimate: each pending future has been running at least
-                    # since the last completion or since start.
-                    if elapsed_total > _TU_TIMEOUT and done_count > 0:
-                        stuck = [(f, idx) for f, idx in pending.items()]
-                        stuck_names = [units[idx].path.name for _, idx in stuck[:5]]
-                        _LOG.warning(
-                            "cpp-deep: %d worker(s) stuck > %ds on: %s%s",
-                            len(stuck), int(_TU_TIMEOUT),
-                            ", ".join(stuck_names),
-                            "..." if len(stuck) > 5 else "",
-                        )
-                if not done and pending:
-                    # No TU completed in the heartbeat window — emit a liveness
-                    # signal so the user doesn't think the process hung.
-                    _LOG.info("cpp-deep: heartbeat — %d/%d done, %.0fs elapsed",
-                              done_count, len(units), time.perf_counter() - started)
-                    _heartbeat(done_count)
-                if done and done_count % _GC_INTERVAL == 0:
+            for future in as_completed(future_to_idx):
+                unit, diags, elapsed, cached = future.result()
+                done_count += 1
+                if cached:
+                    cache_hits += 1
+                total = len(units)
+                avg = (time.perf_counter() - started) / max(done_count, 1)
+                if done_count % max(total // 20, 5) == 0 or elapsed > 30:
+                    tag = " (cached)" if cached else (" - SLOW" if elapsed > 30 else "")
+                    _LOG.info(
+                        "cpp-deep: [%d/%d] %s (%.1fs)%s",
+                        done_count, total, unit.path.name, elapsed, tag,
+                    )
+                _write_status("parsing", total, done_count, unit.path.name,
+                              time.perf_counter() - started, workers, avg)
+                if diags:
+                    parse_errors += 1
+                if done_count % _GC_INTERVAL == 0:
                     _maybe_gc()
         _maybe_gc()
     else:
@@ -312,16 +236,20 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             unit, diags, elapsed, cached = _parse_and_cache(unit)
             if cached:
                 cache_hits += 1
-            _log_progress(i + 1, unit.path.name, elapsed, cached=cached)
+            total = len(units)
+            avg = (time.perf_counter() - started) / max(i + 1, 1)
+            if (i + 1) % max(total // 20, 5) == 0 or elapsed > 30:
+                tag = " (cached)" if cached else (" - SLOW" if elapsed > 30 else "")
+                _LOG.info(
+                    "cpp-deep: [%d/%d] %s (%.1fs)%s",
+                    i + 1, total, unit.path.name, elapsed, tag,
+                )
+            _write_status("parsing", total, i + 1, unit.path.name,
+                          time.perf_counter() - started, workers, avg)
             if diags:
                 parse_errors += 1
             if (i + 1) % _GC_INTERVAL == 0:
                 _maybe_gc()
-            # In single-worker mode, no parallel overlap means every TU boundary
-            # is already a progress point; emit a heartbeat only if the last TU
-            # took longer than _HEARTBEAT_INTERVAL (unlikely without parallel).
-            if time.perf_counter() - last_heartbeat > _HEARTBEAT_INTERVAL:
-                _heartbeat(i + 1)
         _maybe_gc()
 
     fresh = len(units) - cache_hits
@@ -341,8 +269,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     # All TUResults are deserialised at once for the merge phase. Each is
     # ~100 KB of Python records (not the native TU which is already disposed),
     # so 812 TUs ≈ 80 MB — a small fraction of the original multi-GB footprint.
-    # One-shot loading preserves USR-based dedup across all TUs, which
-    # incremental per-TU merging would fragment.
+    # One-shot loading preserves USR-based dedup across all TUs.
     _write_status("merging", len(units), len(units), "",
                   time.perf_counter() - started, workers,
                   total_elapsed / max(len(units), 1))
@@ -405,8 +332,7 @@ def _baseline_file_ids(all_nodes: list[dict]) -> dict[Path, str]:
         except Exception:
             continue
         if key in out:
-            continue  # first symbol per file suffices
-        # Free function / method label is "name()" or ".name()".
+            continue
         if not (isinstance(label, str) and label.endswith("()")):
             continue
         # Skip method nodes (label starts with ".") — their id contains an
@@ -485,7 +411,6 @@ def _common_root(files: set[Path]) -> Path:
     if not common:
         return Path(next(iter(files)).anchor or ".")
     root = Path(*common)
-    # If the common prefix is a file (single-file corpus), use its parent.
     return root if root.is_dir() else root.parent
 
 
