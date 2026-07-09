@@ -49,6 +49,24 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 
 Drop any folder of code, docs, papers, images, or video into graphify and get a queryable knowledge graph. Persistent across sessions, honest audit trail (EXTRACTED/INFERRED/AMBIGUOUS), community detection surfaces cross-document connections you wouldn't think to ask about.
 
+## When `--cpp-deep` is used (C/C++ deep analysis with libclang)
+
+`graphify extract --cpp-deep` invokes libclang to parse every C/C++ translation unit with full preprocessing (macro expansion, cross-TU symbol resolution, cross-DLL call chains). **This is a long-running batch job, not a quick command.** Expect the following behaviour and guide the user accordingly:
+
+- **Parse time**: each TU (`.c`/`.cpp` file) typically takes **seconds to tens of seconds** depending on header complexity. A project with 500–2000 TUs can take **hours** (500 TUs × 30 s/TU ÷ 4 workers ≈ 1 hour). This is NORMAL — clang is doing semantic analysis that tree-sitter alone cannot.
+
+- **Progress monitoring**: while cpp-deep runs, progress is logged to TWO places:
+  - `graphify-out/cpp_deep.log` — line-buffered text log (use `tail -f` to watch live)
+  - `graphify-out/.cpp_deep_status.json` — machine-readable JSON with fields `phase`, `total`, `completed`, `current`, `elapsed_s`, `avg_s_per_tu`, `est_remaining_s`, `last_heartbeat`
+
+- **Heartbeat**: the parser emits a heartbeat log line every 60 seconds even when no TU has completed (e.g. a single file with a massive header chain). If the log file shows heartbeat lines ("heartbeat — N/M done, Xs elapsed"), the process is alive, not hung. The status JSON's `last_heartbeat` field also updates.
+
+- **Do NOT kill the process** during long pauses between progress lines. A single large header file (e.g. `windows.h`) can take several minutes to parse. Check the heartbeat or status file before assuming a hang.
+
+- **Crash recovery**: if the process dies mid-parse (OOM, kill signal, power loss), already-completed TUs are cached in `graphify-out/clang_cache/`. Re-running `--cpp-deep` skips cached TUs and resumes from the interruption point.
+
+- **Communicate with the user**: when you start `--cpp-deep`, tell the user the estimated wait (based on TU count from the first log line) and point them to `tail -f graphify-out/cpp_deep.log` for live progress. Periodically read `.cpp_deep_status.json` and relay the completion percentage.
+
 ## What You Must Do When Invoked
 
 If the user invoked `/graphify --help` or `/graphify -h` (with no other arguments), print the contents of the `## Usage` section above verbatim and stop. Do not run any commands, do not detect files, do not default the path to `.`. Just print the Usage block and return.
