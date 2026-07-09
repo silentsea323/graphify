@@ -4675,7 +4675,9 @@ def main() -> None:
                 logging.getLogger("graphify.cpp_deep").addHandler(_fh)
                 print(f"[graphify extract] Progress log: {graphify_out / 'cpp_deep.log'}")
             except Exception:
-                pass
+                import traceback
+                _warn = logging.getLogger(__name__)
+                _warn.warning("Failed to create cpp-deep progress log: %s", traceback.format_exc())
 
         stages = _StageTimer(cli_timing)
 

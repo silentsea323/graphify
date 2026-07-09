@@ -89,10 +89,14 @@ def merge_into_graph(
             existing_ids.add(canonical_id)
             added_nodes += 1
             # contains/method edge to its parent, if the parent node exists.
+            # Use canonical_id for the target: when USR folds this symbol onto a
+            # definition in a different file (e.g. declaration in include/foo.h →
+            # definition in src/foo.cpp), s.node_id reflects the declaration's stem
+            # while canonical_id is the definition's — the node we just created.
             if s.parent_id and s.parent_id in existing_ids:
                 all_edges.append({
                     "source": s.parent_id,
-                    "target": s.node_id,
+                    "target": canonical_id,
                     "relation": s.parent_relation,
                     "context": "cpp_deep",
                     "confidence": "EXTRACTED",

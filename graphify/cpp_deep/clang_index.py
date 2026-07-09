@@ -347,7 +347,7 @@ def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "
                     ext = child.extent
                     if ext and ext.start.file and ext.end.file:
                         func_extents.append((
-                            Path(ext.start.file.name).name,
+                            Path(ext.start.file.name).resolve().as_posix(),
                             ext.start.line, ext.end.line, nid,
                         ))
                 continue
@@ -446,7 +446,7 @@ def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "
                     continue
                 if not node.spelling or node.spelling not in known_macros:
                     continue
-                fname = Path(loc.file.name).name
+                fname = Path(loc.file.name).resolve().as_posix()
                 line = loc.line
                 for ext_file, start, end, fid in extents_by_line:
                     if ext_file == fname and start <= line <= end:

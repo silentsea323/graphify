@@ -151,14 +151,10 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         _write_status("parsing", total, done_count, current,
                       time.perf_counter() - started, workers, avg)
 
-    def _maybe_gc(force: bool = False) -> None:
-        """Force a GC cycle periodically. libclang native TU memory is held via
-        ctypes objects with __del__ that Python only finalizes on an explicit
-        collect. Without this the disposed TUs' native memory (~hundreds MB per
-        TU for header-heavy files) sits unreclaimed in the process heap until
-        the GC runs on its own schedule, which for 812 TUs means gigabytes."""
-        if force:
-            gc.collect()
+    def _maybe_gc() -> None:
+        """Force a full GC cycle. libclang native TU memory is held via ctypes
+        objects with __del__ that Python only finalizes on an explicit collect."""
+        gc.collect()
 
     parse_errors = 0
     cache_hits = 0
@@ -179,8 +175,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                 if diags:
                     parse_errors += 1
                 if done_count % _GC_INTERVAL == 0:
-                    _maybe_gc(force=True)
-        _maybe_gc(force=True)
+                    _maybe_gc()
+        _maybe_gc()
     else:
         _LOG.info("cpp-deep: parsing %d TUs sequentially (single worker)", len(units))
         for i, unit in enumerate(units):
@@ -191,8 +187,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             if diags:
                 parse_errors += 1
             if (i + 1) % _GC_INTERVAL == 0:
-                _maybe_gc(force=True)
-        _maybe_gc(force=True)
+                _maybe_gc()
+        _maybe_gc()
 
     fresh = len(units) - cache_hits
     total_elapsed = time.perf_counter() - started
@@ -219,12 +215,16 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     from graphify.cpp_deep.cache import load as _cache_load, clear as _cache_clear
     _LOG.info("cpp-deep: loading %d cached results for merge...", len(units))
     results = []
+    cache_misses = 0
     for unit in units:
         r = _cache_load(str(unit.path), unit.args)
         if r is not None:
             results.append(r)
         else:
-            _LOG.warning("cpp-deep: cache miss for %s", unit.path.name)
+            cache_misses += 1
+            _LOG.error("cpp-deep: cache miss for %s — TU will be ABSENT from graph", unit.path.name)
+    if cache_misses:
+        _LOG.error("cpp-deep: %d cache misses — %d TUs are MISSING from the graph", cache_misses, cache_misses)
     stats = merge_into_graph(results, all_nodes, all_edges)
     _LOG.info("cpp-deep merge: %s", stats)
 
@@ -272,10 +272,15 @@ def _baseline_file_ids(all_nodes: list[dict]) -> dict[Path, str]:
             continue
         if key in out:
             continue  # first symbol per file suffices
-        # Free function / method label is "name()" (possibly ".name()").
+        # Free function / method label is "name()" or ".name()".
         if not (isinstance(label, str) and label.endswith("()")):
             continue
-        name = label[:-2].lstrip(".")
+        # Skip method nodes (label starts with ".") — their id contains an
+        # extra class-name segment (make_id(stem, "Foo", "bar")) that we cannot
+        # strip cleanly. File-level free functions give us the correct stem.
+        if label.startswith("."):
+            continue
+        name = label[:-2]
         if not name:
             continue
         suffix = "_" + normalize_id(name)

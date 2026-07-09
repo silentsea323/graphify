@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -154,8 +155,11 @@ def _args_from_entry(entry: dict, directory: Path) -> list[str]:
 
 
 def _split_command(command: str) -> list[str]:
-    # Cheap shlex-like split that tolerates Windows backslashes in paths.
-    return [tok for tok in re.split(r"\s+", command.strip()) if tok]
+    try:
+        return shlex.split(command.strip(), posix=False)
+    except ValueError:
+        # Malformed quoting — fall back to simple whitespace split.
+        return [tok for tok in re.split(r"\s+", command.strip()) if tok]
 
 
 def _filter_clang_args(raw: list[str], directory: Path) -> list[str]:

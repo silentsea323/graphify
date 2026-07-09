@@ -47,7 +47,14 @@ def cache_key(tu_path: str, args: list[str]) -> str:
     h = hashlib.sha256()
     h.update(Path(tu_path).resolve().as_posix().encode())
     h.update(b"\x00")
-    h.update(" ".join(sorted(args)).encode())
+    # Preserve flag order — some flags like -include are order-dependent.
+    h.update(" ".join(args).encode())
+    h.update(b"\x00")
+    # Include source-file content so editing the file invalidates the cache.
+    try:
+        h.update(Path(tu_path).read_bytes())
+    except Exception:
+        pass
     return h.hexdigest()[:16]
 
 
@@ -71,7 +78,7 @@ def write(result: TUResult, args: list[str]) -> None:
         tmp.write_text(payload, encoding="utf-8")
         tmp.replace(cp)
     except Exception:
-        pass
+        _LOG.warning("cpp-deep cache: failed to write %s", Path(result.path).name)
 
 
 def load(tu_path: str, args: list[str]) -> TUResult | None:
@@ -88,10 +95,16 @@ def load(tu_path: str, args: list[str]) -> TUResult | None:
 
 def exists(tu_path: str, args: list[str]) -> bool:
     """True if this TU has a valid cache file."""
-    cp = cache_path(tu_path, args)
-    return cp is not None and cp.is_file()
+    try:
+        cp = cache_path(tu_path, args)
+        return cp is not None and cp.is_file()
+    except Exception:
+        return False
 
 
+# FIXME: this function is currently unused (dead code). If resurrected, convert
+# to a generator (yield instead of accumulating) so memory stays bounded as the
+# docstring claims. Otherwise delete.
 def load_all(unit_paths: list[str], args: list[str]) -> list[TUResult]:
     """Stream-load all cached TUResults in batch order.
 
