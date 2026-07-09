@@ -4620,6 +4620,7 @@ def main() -> None:
         # location if given. Availability is probed inside extract(); a missing
         # libclang degrades to the tree-sitter baseline with a one-line tip.
         if cli_cpp_deep:
+            _cpp_deep_fmt_stashed = None  # set below if libclang is available
             os.environ["GRAPHIFY_CPP_DEEP"] = "1"
             if cli_compile_db:
                 os.environ["GRAPHIFY_CPP_COMPILE_DB"] = cli_compile_db
@@ -4629,18 +4630,17 @@ def main() -> None:
             _ok, _detail = _cpp_status()
             if _ok:
                 print(f"[graphify extract] cpp-deep enabled ({_detail})")
-                # Enable progress logs from the cpp_deep pipeline.
-                # Python's default log level is WARNING — without this all INFO
-                # progress lines (TU count, per-file timing, parse summary) are
-                # silently dropped and the user sees nothing for hours.
-                _hdlr = logging.StreamHandler(sys.stderr)
-                _hdlr.setFormatter(logging.Formatter(
-                    "[graphify cpp-deep] %(message)s"
-                ))
+                # Logger setup (stderr only — the file handler is added below
+                # once the output directory is known).
+                _fmt = logging.Formatter("[graphify cpp-deep] %(message)s")
                 _log = logging.getLogger("graphify.cpp_deep")
                 _log.setLevel(logging.INFO)
-                _log.addHandler(_hdlr)
                 _log.propagate = False
+                _sh = logging.StreamHandler(sys.stderr)
+                _sh.setFormatter(_fmt)
+                _log.addHandler(_sh)
+                # Stashed for the file-handler setup below.
+                _cpp_deep_fmt_stashed = _fmt
             else:
                 print(
                     f"[graphify extract] cpp-deep requested but libclang unavailable "
@@ -4661,6 +4661,21 @@ def main() -> None:
         out_root = (out_dir.resolve() if out_dir else target)
         graphify_out = out_root / _GRAPHIFY_OUT
         graphify_out.mkdir(parents=True, exist_ok=True)
+
+        # Attach a file handler to the cpp-deep logger now that the output dir
+        # is known. This is the handler that lets a `tail -f` monitor progress
+        # even when stderr is captured (e.g. inside a host process).
+        if _cpp_deep_fmt_stashed is not None:
+            try:
+                _fh = logging.FileHandler(
+                    str(graphify_out / "cpp_deep.log"), encoding="utf-8")
+                _fh.setFormatter(_cpp_deep_fmt_stashed)
+                if hasattr(_fh.stream, "reconfigure"):
+                    _fh.stream.reconfigure(line_buffering=True)
+                logging.getLogger("graphify.cpp_deep").addHandler(_fh)
+                print(f"[graphify extract] Progress log: {graphify_out / 'cpp_deep.log'}")
+            except Exception:
+                pass
 
         stages = _StageTimer(cli_timing)
 
