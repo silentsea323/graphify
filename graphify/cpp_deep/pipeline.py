@@ -22,7 +22,7 @@ import json as _json
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -45,7 +45,8 @@ def _status_file() -> Path | None:
 
 
 def _write_status(phase: str, total: int, completed: int, current: str,
-                  elapsed_s: float, workers: int, avg_s_per_tu: float = 0.0) -> None:
+                  elapsed_s: float, workers: int, avg_s_per_tu: float = 0.0,
+                  last_beat: float = 0.0) -> None:
     """Atomically write a progress status file. Fails silently on any error."""
     try:
         sf = _status_file()
@@ -63,6 +64,7 @@ def _write_status(phase: str, total: int, completed: int, current: str,
             "workers": workers,
             "avg_s_per_tu": round(avg_s_per_tu, 2),
             "est_remaining_s": round(est, 1),
+            "last_heartbeat": round(last_beat, 1) if last_beat else round(elapsed_s, 1),
         }, ensure_ascii=False)
         tmp = sf.with_suffix(".tmp")
         tmp.write_text(payload, encoding="utf-8")
@@ -183,22 +185,49 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     parse_errors = 0
     cache_hits = 0
     started = time.perf_counter()
+    last_heartbeat = started
+    _HEARTBEAT_INTERVAL = 60.0  # emit a heartbeat every N seconds when idle
     _write_status("parsing", len(units), 0, "", 0, workers)
+
+    def _heartbeat(done_count: int) -> None:
+        """Update the status file with a timestamp so external monitors know the
+        process is alive even when no TU has completed recently (e.g. a single
+        header-heavy file takes minutes to parse)."""
+        nonlocal last_heartbeat
+        now = time.perf_counter()
+        elapsed = now - started
+        total = len(units)
+        avg = elapsed / max(done_count, 1)
+        _write_status("parsing", total, done_count, "...",
+                      elapsed, workers, avg, last_beat=now)
+        last_heartbeat = now
 
     if workers > 1 and len(units) > 1:
         _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_to_idx = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
+            pending = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
             done_count = 0
-            for future in as_completed(future_to_idx):
-                unit, diags, elapsed, cached = future.result()
-                done_count += 1
-                if cached:
-                    cache_hits += 1
-                _log_progress(done_count, unit.path.name, elapsed, cached=cached)
-                if diags:
-                    parse_errors += 1
-                if done_count % _GC_INTERVAL == 0:
+            while pending:
+                # Wait for at most _HEARTBEAT_INTERVAL seconds. If nothing
+                # completes in that window, emit a heartbeat so the log file
+                # and status JSON prove the process is still alive.
+                done, pending = wait(pending, timeout=_HEARTBEAT_INTERVAL,
+                                     return_when="FIRST_COMPLETED")
+                for future in done:
+                    unit, diags, elapsed, cached = future.result()
+                    done_count += 1
+                    if cached:
+                        cache_hits += 1
+                    _log_progress(done_count, unit.path.name, elapsed, cached=cached)
+                    if diags:
+                        parse_errors += 1
+                if not done and pending:
+                    # No TU completed in the heartbeat window — emit a liveness
+                    # signal so the user doesn't think the process hung.
+                    _LOG.info("cpp-deep: heartbeat — %d/%d done, %.0fs elapsed",
+                              done_count, len(units), time.perf_counter() - started)
+                    _heartbeat(done_count)
+                if done and done_count % _GC_INTERVAL == 0:
                     _maybe_gc()
         _maybe_gc()
     else:
@@ -212,6 +241,11 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                 parse_errors += 1
             if (i + 1) % _GC_INTERVAL == 0:
                 _maybe_gc()
+            # In single-worker mode, no parallel overlap means every TU boundary
+            # is already a progress point; emit a heartbeat only if the last TU
+            # took longer than _HEARTBEAT_INTERVAL (unlikely without parallel).
+            if time.perf_counter() - last_heartbeat > _HEARTBEAT_INTERVAL:
+                _heartbeat(i + 1)
         _maybe_gc()
 
     fresh = len(units) - cache_hits
