@@ -57,15 +57,13 @@ Drop any folder of code, docs, papers, images, or video into graphify and get a 
 
 - **Progress monitoring**: while cpp-deep runs, progress is logged to TWO places:
   - `graphify-out/cpp_deep.log` — line-buffered text log (use `tail -f` to watch live)
-  - `graphify-out/.cpp_deep_status.json` — machine-readable JSON with fields `phase`, `total`, `completed`, `current`, `elapsed_s`, `avg_s_per_tu`, `est_remaining_s`, `last_heartbeat`
+  - `graphify-out/.cpp_deep_status.json` — machine-readable JSON with fields `phase`, `total`, `completed`, `current`, `elapsed_s`, `avg_s_per_tu`, `est_remaining_s`
 
-- **Heartbeat**: the parser emits a heartbeat log line every 60 seconds even when no TU has completed (e.g. a single file with a massive header chain). If the log file shows heartbeat lines ("heartbeat — N/M done, Xs elapsed"), the process is alive, not hung. The status JSON's `last_heartbeat` field also updates.
-
-- **Do NOT kill the process** during long pauses between progress lines. A single large header file (e.g. `windows.h`) can take several minutes to parse. Check the heartbeat or status file before assuming a hang.
+- **Long pauses are normal**: a single large header file (e.g. `windows.h`) can take several minutes to parse. Progress lines and status updates only appear when a TU completes — between completions there is no output. This does NOT mean the process is hung.
 
 - **Crash recovery**: if the process dies mid-parse (OOM, kill signal, power loss), already-completed TUs are cached in `graphify-out/clang_cache/`. Re-running `--cpp-deep` skips cached TUs and resumes from the interruption point.
 
-- **Stuck workers**: libclang may hang on files with incomplete compile args (e.g. protobuf-generated code missing include paths). After `GRAPHIFY_CPP_TU_TIMEOUT` seconds (default 600 = 10 min), stuck files are logged with a warning so the user can add them to `.graphifyignore`.
+- **Slow files**: `[N/TOTAL] file.cpp (XXXs) - SLOW` lines indicate files taking > 30 seconds. These are usually template-heavy or have deep include chains. They will eventually complete.
 
 - **Communicate with the user**: when you start `--cpp-deep`, tell the user the estimated wait (based on TU count from the first log line) and point them to `tail -f graphify-out/cpp_deep.log` for live progress. Periodically read `.cpp_deep_status.json` and relay the completion percentage.
 
