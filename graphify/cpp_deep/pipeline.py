@@ -121,13 +121,17 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         max_w = min(cpu, 4)
     workers = min(max_w, len(units))
 
-    def _parse_unit(unit):
-        """Worker: parse one TU, return (unit, result) so the caller can preserve
-        the original tuple ordering for deterministic output."""
+    def _parse_and_cache(unit):
+        """Worker: parse one TU, write its result to disk cache, return metadata only.
+        The TUResult is written to ``clang_cache/<hash>.json`` and the native TU is
+        immediately disposed — the calling thread never holds the full AST records
+        in memory."""
+        from graphify.cpp_deep.cache import write as _cache_write
         t0 = time.perf_counter()
         res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
         elapsed = time.perf_counter() - t0
-        return unit, res, elapsed
+        _cache_write(res, unit.args)
+        return unit, res.diagnostics, elapsed
 
     _GC_INTERVAL = 20  # force GC every N TUs to reclaim disposed libclang native memory
 
@@ -153,7 +157,6 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         if force:
             gc.collect()
 
-    results = []
     parse_errors = 0
     started = time.perf_counter()
     _write_status("parsing", len(units), 0, "", 0, workers)
@@ -161,28 +164,23 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     if workers > 1 and len(units) > 1:
         _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_to_idx = {pool.submit(_parse_unit, u): i for i, u in enumerate(units)}
+            future_to_idx = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
             done_count = 0
             for future in as_completed(future_to_idx):
-                unit, res, elapsed = future.result()
-                idx = future_to_idx[future]
-                results.append((idx, res))
+                unit, diags, elapsed = future.result()
                 done_count += 1
                 _log_progress(done_count, unit.path.name, elapsed)
-                if res.diagnostics:
+                if diags:
                     parse_errors += 1
                 if done_count % _GC_INTERVAL == 0:
                     _maybe_gc(force=True)
-        # Restore deterministic TU order.
-        results = [r for _, r in sorted(results, key=lambda x: x[0])]
         _maybe_gc(force=True)
     else:
         _LOG.info("cpp-deep: parsing %d TUs sequentially (single worker)", len(units))
         for i, unit in enumerate(units):
-            _, res, elapsed = _parse_unit(unit)
-            results.append(res)
+            unit, diags, elapsed = _parse_and_cache(unit)
             _log_progress(i + 1, unit.path.name, elapsed)
-            if res.diagnostics:
+            if diags:
                 parse_errors += 1
             if (i + 1) % _GC_INTERVAL == 0:
                 _maybe_gc(force=True)
@@ -198,15 +196,29 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                   total_elapsed, workers,
                   total_elapsed / max(len(units), 1))
 
+    # ── load cached results & merge ──────────────────────────────────────
+    # All TUResults are deserialised at once for the merge phase. Each is
+    # ~100 KB of Python records (not the native TU which is already disposed),
+    # so 812 TUs ≈ 80 MB — a small fraction of the original multi-GB footprint.
+    # One-shot loading preserves USR-based dedup across all TUs, which
+    # incremental per-TU merging would fragment.
     _write_status("merging", len(units), len(units), "",
                   time.perf_counter() - started, workers,
                   total_elapsed / max(len(units), 1))
+    from graphify.cpp_deep.cache import load as _cache_load, clear as _cache_clear
+    _LOG.info("cpp-deep: loading %d cached results for merge...", len(units))
+    results = []
+    for unit in units:
+        r = _cache_load(str(unit.path), unit.args)
+        if r is not None:
+            results.append(r)
+        else:
+            _LOG.warning("cpp-deep: cache miss for %s", unit.path.name)
     stats = merge_into_graph(results, all_nodes, all_edges)
-    _LOG.info(
-        "cpp-deep merge: %s",
-        stats,
-    )
-    # Clean up the status file so completed runs don't leave stale progress.
+    _LOG.info("cpp-deep merge: %s", stats)
+
+    # Clean up: remove cache dir + status file.
+    _cache_clear()
     try:
         sf = _status_file()
         if sf is not None and sf.exists():
