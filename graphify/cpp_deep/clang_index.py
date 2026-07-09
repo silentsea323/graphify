@@ -424,39 +424,57 @@ def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "
             pass
         return False
 
+    # ── walk + macro-use pass ────────────────────────────────────────────
+    # Walk the main AST first, then do a single TU-level pass for macro
+    # instantiations (MACRO_INSTANTIATION cursors are NOT children of
+    # function bodies so the per-function _walk_calls misses them).
     try:
         _walk(tu.cursor, None)
     except Exception as exc:
         result.diagnostics.append(f"walk failed: {exc}")
 
-    # TU-level pass: attribute each in-corpus MACRO_INSTANTIATION to the function
-    # whose extent encloses it, so the graph records caller -> macro provenance
-    # alongside the already-captured expanded call. Sorting extents by span width
-    # picks the innermost enclosing function on overlaps.
+    known_macros = {m.label for m in result.macros}
+    extents_by_line = sorted(func_extents, key=lambda e: e[2] - e[1]) if func_extents else []
+
+    if known_macros and extents_by_line:
+        try:
+            for node in tu.cursor.walk_preorder():
+                if node.kind != _CURSORKIND.MACRO_INSTANTIATION:
+                    continue
+                loc = node.location
+                if not (loc and loc.file):
+                    continue
+                if not node.spelling or node.spelling not in known_macros:
+                    continue
+                fname = Path(loc.file.name).name
+                line = loc.line
+                for ext_file, start, end, fid in extents_by_line:
+                    if ext_file == fname and start <= line <= end:
+                        result.macro_uses.append(MacroUse(
+                            caller_id=fid,
+                            macro_name=node.spelling,
+                            source_file=_rel(loc.file.name),
+                            line=line,
+                        ))
+                        break
+        except Exception as exc:
+            result.diagnostics.append(f"macro-use pass failed: {exc}")
+
+    # ── dispose the native TranslationUnit (critical for memory) ─────────
+    # libclang holds the entire preprocessed AST (millions of nodes for
+    # header-heavy TUs) in native memory via a CXTranslationUnit handle.
+    # Python's __del__ calls clang_disposeTranslationUnit() eventually, but
+    # GC of __del__ objects is slow and unreliable under memory pressure.
+    # Explicit dispose + dereference lets the OS reclaim pages synchronously
+    # before we move to the next TU.
     try:
-        known_macros = {m.label for m in result.macros}
-        extents_by_line = sorted(func_extents, key=lambda e: e[2] - e[1])
-        for node in tu.cursor.walk_preorder():
-            if node.kind != _CURSORKIND.MACRO_INSTANTIATION:
-                continue
-            loc = node.location
-            if not (loc and loc.file):
-                continue
-            if not node.spelling or node.spelling not in known_macros:
-                continue  # only our own macros, not system ones
-            fname = Path(loc.file.name).name
-            line = loc.line
-            for ext_file, start, end, fid in extents_by_line:
-                if ext_file == fname and start <= line <= end:
-                    result.macro_uses.append(MacroUse(
-                        caller_id=fid,
-                        macro_name=node.spelling,
-                        source_file=_rel(loc.file.name),
-                        line=line,
-                    ))
-                    break
-    except Exception as exc:
-        result.diagnostics.append(f"macro-use pass failed: {exc}")
+        tu.cursor._tu = None
+    except Exception:
+        pass
+    try:
+        del tu
+    except Exception:
+        pass
 
     return result
 

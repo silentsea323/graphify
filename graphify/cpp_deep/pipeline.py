@@ -17,6 +17,7 @@ Any failure raises out to ``resolver.resolve_cpp_deep`` which keeps the baseline
 """
 from __future__ import annotations
 
+import gc
 import json as _json
 import logging
 import os
@@ -128,6 +129,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         elapsed = time.perf_counter() - t0
         return unit, res, elapsed
 
+    _GC_INTERVAL = 20  # force GC every N TUs to reclaim disposed libclang native memory
+
     def _log_progress(done_count: int, current: str, elapsed: float) -> None:
         """Log one progress line + update the external status file."""
         total = len(units)
@@ -141,6 +144,15 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         _write_status("parsing", total, done_count, current,
                       time.perf_counter() - started, workers, avg)
 
+    def _maybe_gc(force: bool = False) -> None:
+        """Force a GC cycle periodically. libclang native TU memory is held via
+        ctypes objects with __del__ that Python only finalizes on an explicit
+        collect. Without this the disposed TUs' native memory (~hundreds MB per
+        TU for header-heavy files) sits unreclaimed in the process heap until
+        the GC runs on its own schedule, which for 812 TUs means gigabytes."""
+        if force:
+            gc.collect()
+
     results = []
     parse_errors = 0
     started = time.perf_counter()
@@ -148,7 +160,6 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
 
     if workers > 1 and len(units) > 1:
         _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
-        # Submit all at once, collect as they finish.
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_to_idx = {pool.submit(_parse_unit, u): i for i, u in enumerate(units)}
             done_count = 0
@@ -160,8 +171,11 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                 _log_progress(done_count, unit.path.name, elapsed)
                 if res.diagnostics:
                     parse_errors += 1
+                if done_count % _GC_INTERVAL == 0:
+                    _maybe_gc(force=True)
         # Restore deterministic TU order.
         results = [r for _, r in sorted(results, key=lambda x: x[0])]
+        _maybe_gc(force=True)
     else:
         _LOG.info("cpp-deep: parsing %d TUs sequentially (single worker)", len(units))
         for i, unit in enumerate(units):
@@ -170,6 +184,9 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             _log_progress(i + 1, unit.path.name, elapsed)
             if res.diagnostics:
                 parse_errors += 1
+            if (i + 1) % _GC_INTERVAL == 0:
+                _maybe_gc(force=True)
+        _maybe_gc(force=True)
 
     total_elapsed = time.perf_counter() - started
     _LOG.info(
