@@ -4481,6 +4481,7 @@ def main() -> None:
         cli_cpp_deep: bool = False
         cli_cpp_workers: int | None = None
         cli_compile_db: str | None = None
+        _cpp_deep_fmt_stashed = None  # set within if cli_cpp_deep, read below
         no_cluster = False
         dedup_llm = False
         google_workspace = False
