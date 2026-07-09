@@ -743,3 +743,39 @@ def test_cache_dir_creates_on_demand(monkeypatch, tmp_path):
     assert cd is not None
     assert cd.exists()
     assert cd.name == "clang_cache"
+
+
+# ── ignore patterns ─────────────────────────────────────────────────────
+
+
+def test_load_ignore_patterns_loads_graphifyignore(tmp_path):
+    """When .graphifyignore exists, patterns should be loaded."""
+    (tmp_path / ".graphifyignore").write_text("*.ph.h\ngenerated/\n")
+    from graphify.cpp_deep.pipeline import _load_ignore_patterns
+    patterns = _load_ignore_patterns(tmp_path)
+    assert len(patterns) >= 2
+
+
+def test_load_ignore_patterns_empty_without_ignore_file(tmp_path):
+    """No .graphifyignore = no patterns."""
+    from graphify.cpp_deep.pipeline import _load_ignore_patterns
+    patterns = _load_ignore_patterns(tmp_path)
+    assert patterns == []
+
+
+def test_is_ignored_path_matches_pattern(tmp_path):
+    """A file matching a .graphifyignore pattern should be flagged as ignored."""
+    (tmp_path / ".graphifyignore").write_text("*.ph.h\n")
+    from graphify.cpp_deep.pipeline import _load_ignore_patterns, _is_ignored_path
+    patterns = _load_ignore_patterns(tmp_path)
+    (tmp_path / "generated.ph.h").write_text("// ignored")
+    assert _is_ignored_path(tmp_path / "generated.ph.h", tmp_path, patterns) is True
+
+
+def test_is_ignored_path_non_matching(tmp_path):
+    """A normal .h file should NOT be flagged as ignored."""
+    (tmp_path / ".graphifyignore").write_text("*.ph.h\n")
+    from graphify.cpp_deep.pipeline import _load_ignore_patterns, _is_ignored_path
+    patterns = _load_ignore_patterns(tmp_path)
+    (tmp_path / "normal.h").write_text("// ok")
+    assert _is_ignored_path(tmp_path / "normal.h", tmp_path, patterns) is False

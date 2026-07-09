@@ -135,7 +135,8 @@ def _require_clang():
 # ── Translation-unit parsing → records ───────────────────────────────────────
 
 
-def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "TUResult":
+def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None,
+                           ignore_filter=None) -> "TUResult":
     """Parse one TranslationUnit into a TUResult of symbols/calls/macros.
 
     ``unit`` is a ``compile_db.TranslationUnit``. ``root`` relativizes source paths so
@@ -147,6 +148,10 @@ def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "
     the baseline's cache_root. ``file_id_of`` similarly maps to the baseline FILE-NODE
     id, used as the parent of `contains` edges for newly-added nodes. When either is
     absent, ids fall back to a root-relativized derivation.
+
+    ``ignore_filter`` (optional) returns True for paths that should be excluded
+    (matching .graphifyignore/.gitignore patterns), preventing symbols from
+    ignored headers being recorded as graph nodes.
     """
     cindex = _require_clang()
     from graphify.cpp_deep.records import (
@@ -226,17 +231,20 @@ def parse_translation_unit(unit, root: Path, stem_of=None, file_id_of=None) -> "
             return Path(path).as_posix()
 
     def _in_corpus(cursor) -> bool:
-        """Only record symbols physically located in a file under the scan root.
-        System headers (stdio.h etc.) must NOT become nodes — they're external."""
+        """Only record symbols physically located in a file under the scan root
+        AND not excluded by .graphifyignore / .gitignore. System headers and
+        user-ignored generated files must NOT become nodes."""
         loc = cursor.location
         if loc is None or loc.file is None:
             return False
         fpath = Path(loc.file.name)
         try:
             fpath.resolve().relative_to(root)
-            return True
         except Exception:
             return False
+        if ignore_filter is not None and ignore_filter(fpath):
+            return False
+        return True
 
     # Track enclosing function so calls attribute to the right caller.
     _CURSORKIND = cindex.CursorKind

@@ -78,6 +78,19 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     from graphify.cpp_deep.merge import merge_into_graph
 
     cpp_files, root = _collect_cpp_files(all_nodes)
+
+    # Honour .graphifyignore (+ .gitignore): clang may discover symbols inside
+    # headers that the user marked as ignored (e.g. generated .ph.h, precompiled
+    # headers). We filter BEFORE the TU list is built so ignored directories
+    # don't even enter the parse queue.
+    ignore_patterns = _load_ignore_patterns(root)
+    if ignore_patterns:
+        before = len(cpp_files)
+        cpp_files = [f for f in cpp_files if not _is_ignored_path(f, root, ignore_patterns)]
+        skipped_ignored = before - len(cpp_files)
+        if skipped_ignored:
+            _LOG.info("cpp-deep: skipped %d file(s) matching .graphifyignore", skipped_ignored)
+
     if not cpp_files:
         _LOG.info("cpp-deep: no C/C++ source files found in baseline; nothing to do")
         _write_status("skipped", 0, 0, "no C/C++ source files in corpus", 0, 0, 0)
@@ -126,6 +139,11 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         max_w = min(cpu, 4)
     workers = min(max_w, len(units))
 
+    # Build an ignore-filter callback for clang's _in_corpus: prevents recording
+    # symbols discovered in user-ignored headers (generated .ph.h, precompiled, etc.)
+    def _ignore_filter(abs_path: Path) -> bool:
+        return _is_ignored_path(abs_path, root, ignore_patterns) if ignore_patterns else False
+
     def _parse_and_cache(unit):
         """Worker: parse one TU, write its result to disk cache, return metadata only.
         Skips the expensive libclang parse if a valid cache file already exists (crash
@@ -136,7 +154,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
             elapsed = 0.0  # cached — no parse cost
             diags: list[str] = []
             return unit, diags, elapsed, True
-        res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of)
+        res = parse_translation_unit(unit, root, stem_of=_stem_of, file_id_of=_file_id_of,
+                                      ignore_filter=_ignore_filter)
         elapsed = time.perf_counter() - t0
         _cache_write(res, unit.args)
         return unit, res.diagnostics, elapsed, False
@@ -358,3 +377,22 @@ def _common_root(files: set[Path]) -> Path:
     root = Path(*common)
     # If the common prefix is a file (single-file corpus), use its parent.
     return root if root.is_dir() else root.parent
+
+
+def _load_ignore_patterns(root: Path) -> list[tuple[Path, str]]:
+    """Load .graphifyignore + .gitignore patterns, matching graphify's detect.py."""
+    try:
+        from graphify.detect import _load_graphifyignore
+        return _load_graphifyignore(root)
+    except Exception:
+        return []
+
+
+def _is_ignored_path(path: Path, root: Path,
+                     patterns: list[tuple[Path, str]]) -> bool:
+    """Check if a path matches any ignore pattern, reusing graphify's logic."""
+    try:
+        from graphify.detect import _is_ignored
+        return _is_ignored(path, root, patterns)
+    except Exception:
+        return False
