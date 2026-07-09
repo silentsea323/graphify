@@ -65,6 +65,8 @@ Drop any folder of code, docs, papers, images, or video into graphify and get a 
 
 - **Crash recovery**: if the process dies mid-parse (OOM, kill signal, power loss), already-completed TUs are cached in `graphify-out/clang_cache/`. Re-running `--cpp-deep` skips cached TUs and resumes from the interruption point.
 
+- **Stuck workers**: libclang may hang on files with incomplete compile args (e.g. protobuf-generated code missing include paths). After `GRAPHIFY_CPP_TU_TIMEOUT` seconds (default 600 = 10 min), stuck files are logged with a warning so the user can add them to `.graphifyignore`.
+
 - **Communicate with the user**: when you start `--cpp-deep`, tell the user the estimated wait (based on TU count from the first log line) and point them to `tail -f graphify-out/cpp_deep.log` for live progress. Periodically read `.cpp_deep_status.json` and relay the completion percentage.
 
 ## What You Must Do When Invoked

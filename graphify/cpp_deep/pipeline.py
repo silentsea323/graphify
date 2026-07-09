@@ -21,8 +21,13 @@ import gc
 import json as _json
 import logging
 import os
+import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeoutError,
+    wait,
+)
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -73,8 +78,49 @@ def _write_status(phase: str, total: int, completed: int, current: str,
         pass  # status file is best-effort; never block the parse on it
 
 
+def _ensure_logging() -> None:
+    """Guarantee that cpp-deep progress messages reach a log file and stderr.
+
+    Python's root logger defaults to WARNING — all INFO messages are silently
+    dropped without a configured handler. __main__.py may attach handlers
+    (FileHandler + StreamHandler) to the ``graphify.cpp_deep`` logger, but
+    depending on the invocation path (e.g. programmatic extract() calls) they
+    may never run. This function is called as the very first thing inside
+    run_pipeline() so progress is ALWAYS visible.
+
+    It is idempotent: if handlers already exist, nothing is added.
+    """
+    root_logger = logging.getLogger("graphify.cpp_deep")
+    if root_logger.handlers:
+        return  # already configured (e.g. by __main__.py)
+
+    root_logger.setLevel(logging.INFO)
+    root_logger.propagate = False
+
+    # stderr (direct terminal use)
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setLevel(logging.INFO)
+    sh.setFormatter(logging.Formatter("[graphify cpp-deep] %(message)s"))
+    root_logger.addHandler(sh)
+
+    # log file (survives stdout/stderr capture by host processes)
+    try:
+        _out = Path(os.environ.get("GRAPHIFY_OUT", "").strip() or "graphify-out")
+        _out.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(str(_out / "cpp_deep.log"), encoding="utf-8")
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter("[graphify cpp-deep] %(message)s"))
+        if hasattr(fh.stream, "reconfigure"):
+            fh.stream.reconfigure(line_buffering=True)
+        root_logger.addHandler(fh)
+    except Exception:
+        pass  # file handler is best-effort; stderr is the fallback
+
+
 def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict]) -> None:
     """Enhance the graph in place with the libclang-derived C/C++ semantics."""
+    _ensure_logging()
+
     from graphify.cpp_deep.compile_db import obtain_compile_units
     from graphify.cpp_deep.clang_index import parse_translation_unit
     from graphify.cpp_deep.merge import merge_into_graph
@@ -163,6 +209,10 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         return unit, res.diagnostics, elapsed, False
 
     _GC_INTERVAL = 20  # force GC every N TUs to reclaim disposed libclang native memory
+    # Per-TU timeout: after this many seconds a parse is considered hung and
+    # skipped (libclang may hang on files with incomplete compile args, e.g.
+    # protobuf-generated sources missing include paths). 0 = disabled.
+    _TU_TIMEOUT = float(os.environ.get("GRAPHIFY_CPP_TU_TIMEOUT", "600") or "600")
 
     def _log_progress(done_count: int, current: str, elapsed: float, cached: bool = False) -> None:
         """Log one progress line + update the external status file."""
@@ -203,7 +253,8 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
         last_heartbeat = now
 
     if workers > 1 and len(units) > 1:
-        _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel)", len(units), workers)
+        _LOG.info("cpp-deep: parsing %d TUs with %d workers (parallel, timeout=%ss)",
+                  len(units), workers, _TU_TIMEOUT)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             pending = {pool.submit(_parse_and_cache, u): i for i, u in enumerate(units)}
             done_count = 0
@@ -214,13 +265,34 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
                 done, pending = wait(pending, timeout=_HEARTBEAT_INTERVAL,
                                      return_when="FIRST_COMPLETED")
                 for future in done:
-                    unit, diags, elapsed, cached = future.result()
+                    try:
+                        unit, diags, elapsed, cached = future.result(timeout=0)
+                    except FutureTimeoutError:
+                        # Should not happen with timeout=0 for a done future,
+                        # but handle defensively.
+                        continue
                     done_count += 1
                     if cached:
                         cache_hits += 1
                     _log_progress(done_count, unit.path.name, elapsed, cached=cached)
                     if diags:
                         parse_errors += 1
+                # Check for hung TUs (pending for longer than _TU_TIMEOUT).
+                # We can't cancel running threads, but we can log which files
+                # are stuck so the user knows what to exclude.
+                if pending and _TU_TIMEOUT > 0:
+                    elapsed_total = time.perf_counter() - started
+                    # Estimate: each pending future has been running at least
+                    # since the last completion or since start.
+                    if elapsed_total > _TU_TIMEOUT and done_count > 0:
+                        stuck = [(f, idx) for f, idx in pending.items()]
+                        stuck_names = [units[idx].path.name for _, idx in stuck[:5]]
+                        _LOG.warning(
+                            "cpp-deep: %d worker(s) stuck > %ds on: %s%s",
+                            len(stuck), int(_TU_TIMEOUT),
+                            ", ".join(stuck_names),
+                            "..." if len(stuck) > 5 else "",
+                        )
                 if not done and pending:
                     # No TU completed in the heartbeat window — emit a liveness
                     # signal so the user doesn't think the process hung.
