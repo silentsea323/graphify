@@ -5367,17 +5367,22 @@ def main() -> None:
         directed_opt = False
         deep_opt = False
         out_dir_opt: Path | None = None
-        for a in sys.argv[2:]:
+        i = 2
+        while i < len(sys.argv):
+            a = sys.argv[i]
             if a == "--directed":
-                directed_opt = True
-            elif a == "--mode" and "--mode=deep" not in str(sys.argv):
-                pass  # handled by the startswith below
-            elif a.startswith("--mode=deep") or a == "--mode deep":
-                deep_opt = True
-            elif a == "--out" and sys.argv.index(a) + 1 < len(sys.argv):
-                out_dir_opt = Path(sys.argv[sys.argv.index(a) + 1])
+                directed_opt = True; i += 1
+            elif a in ("--mode", "--mode=deep") or a.startswith("--mode="):
+                v = a.split("=", 1)[1] if "=" in a else (sys.argv[i + 1] if i + 1 < len(sys.argv) else "")
+                if v == "deep":
+                    deep_opt = True
+                i += 2 if "=" not in a else 1
+            elif a == "--out" and i + 1 < len(sys.argv):
+                out_dir_opt = Path(sys.argv[i + 1]); i += 2
             elif a.startswith("--out="):
-                out_dir_opt = Path(a.split("=", 1)[1])
+                out_dir_opt = Path(a.split("=", 1)[1]); i += 1
+            else:
+                i += 1
 
         if not directed_opt and not deep_opt:
             print("Usage: graphify optimize --directed [--mode deep] [--out DIR]", file=sys.stderr)
