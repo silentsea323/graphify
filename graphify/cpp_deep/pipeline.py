@@ -273,7 +273,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     _write_status("merging", len(units), len(units), "",
                   time.perf_counter() - started, workers,
                   total_elapsed / max(len(units), 1))
-    from graphify.cpp_deep.cache import load as _cache_load, clear as _cache_clear
+    from graphify.cpp_deep.cache import load as _cache_load
     _LOG.info("cpp-deep: loading %d cached results for merge...", len(units))
     results = []
     cache_misses = 0
@@ -289,8 +289,7 @@ def run_pipeline(per_file: list[dict], all_nodes: list[dict], all_edges: list[di
     stats = merge_into_graph(results, all_nodes, all_edges)
     _LOG.info("cpp-deep merge: %s", stats)
 
-    # Clean up: remove cache dir + status file.
-    _cache_clear()
+    # Remove status file only (cache is preserved for incremental --update).
     try:
         sf = _status_file()
         if sf is not None and sf.exists():
