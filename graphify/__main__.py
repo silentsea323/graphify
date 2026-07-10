@@ -3790,6 +3790,9 @@ def main() -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        cpp_deep_update = False
+        cpp_workers_update: int | None = None
+        compile_db_update: str | None = None
         args = sys.argv[2:]
         watch_arg: str | None = None
         for a in args:
@@ -3798,6 +3801,15 @@ def main() -> None:
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                continue
+            if a == "--cpp-deep":
+                cpp_deep_update = True
+                continue
+            if a.startswith("--cpp-workers="):
+                cpp_workers_update = int(a.split("=", 1)[1])
+                continue
+            if a.startswith("--compile-db="):
+                compile_db_update = a.split("=", 1)[1]
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -3821,7 +3833,15 @@ def main() -> None:
             sys.exit(1)
         from graphify.watch import _rebuild_code
 
-        print(f"Re-extracting code files in {watch_path} (no LLM needed)...")
+        if cpp_deep_update:
+            os.environ["GRAPHIFY_CPP_DEEP"] = "1"
+            if compile_db_update:
+                os.environ["GRAPHIFY_CPP_COMPILE_DB"] = compile_db_update
+            if cpp_workers_update is not None and cpp_workers_update > 0:
+                os.environ["GRAPHIFY_CPP_WORKERS"] = str(cpp_workers_update)
+            print(f"Re-extracting code files in {watch_path} (cpp-deep enabled)...")
+        else:
+            print(f"Re-extracting code files in {watch_path} (no LLM needed)...")
         # Interactive CLI: block on the per-repo lock rather than skip, so the
         # user sees their explicit `graphify update` complete instead of
         # exiting silently when a hook-driven rebuild happens to be running.
