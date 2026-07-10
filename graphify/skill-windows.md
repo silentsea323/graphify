@@ -223,6 +223,12 @@ detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encodin
 for f in detect.get('files', {}).get('code', []):
     code_files.extend(collect_files(Path(f)) if Path(f).is_dir() else [Path(f)])
 
+# When --cpp-deep is requested, enable the deep C/C++ pass.
+cpp_deep = '--cpp-deep' in sys.argv
+if cpp_deep:
+    os.environ['GRAPHIFY_CPP_DEEP'] = '1'
+    print(f'[graphify] cpp-deep enabled for C/C++ deep analysis')
+
 if code_files:
     result = extract(code_files, cache_root=Path('INPUT_PATH'))
     Path('graphify-out/.graphify_ast.json').write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding=\"utf-8\")
