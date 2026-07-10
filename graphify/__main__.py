@@ -5398,13 +5398,14 @@ def main() -> None:
         if directed_opt:
             print(f"[graphify optimize] Rebuilding as directed graph...")
             from graphify.build import build_from_json
+            from graphify.cluster import cluster as _cluster
+            from graphify.export import to_json as _to_json
             g_directed = g_data.copy()
             g_directed["directed"] = True
             G_opt = build_from_json(g_directed, directed=True)
-            # Save
-            from graphify.export import to_json
-            to_json(G_opt, graph_json)
-            print(f"[graphify optimize] Directed graph written: {G_opt.number_of_nodes()} nodes, {G_opt.number_of_edges()} edges")
+            communities = _cluster(G_opt)
+            _to_json(G_opt, communities, str(graph_json))
+            print(f"[graphify optimize] Directed graph written: {G_opt.number_of_nodes()} nodes, {G_opt.number_of_edges()} edges, {len(communities)} communities")
 
         # ── --mode deep: semantic LLM extraction on existing code files ──
         if deep_opt:
@@ -5429,31 +5430,18 @@ def main() -> None:
                     print(f"[graphify optimize] Added {len(sem.get('edges', []))} edges from deep semantic extraction")
                     # Rebuild
                     from graphify.build import build_from_json
+                    from graphify.cluster import cluster as _cluster
                     G_opt = build_from_json(g_data, directed=g_data.get("directed", False))
+                    communities = _cluster(G_opt)
                     from graphify.export import to_json
-                    to_json(G_opt, graph_json)
-                    print(f"[graphify optimize] Graph updated: {G_opt.number_of_nodes()} nodes, {G_opt.number_of_edges()} edges")
+                    to_json(G_opt, communities, str(graph_json))
+                    print(f"[graphify optimize] Graph updated: {G_opt.number_of_nodes()} nodes, {len(communities)} communities")
                 else:
                     print("[graphify optimize] No LLM backend configured — skipping semantic extraction", file=sys.stderr)
             else:
                 print("[graphify optimize] No semantic files (docs/papers/images) found — skipping", file=sys.stderr)
 
-        # Re-cluster
-        print(f"[graphify optimize] Re-clustering...")
-        G_final = json.loads(graph_json.read_text(encoding="utf-8"))
-        from graphify.build import build_from_json as _b2
-        G = _b2(G_final, directed=directed_opt or g_data.get("directed", False))
-        from graphify.cluster import cluster as _cluster
-        communities = _cluster(G)
-        from graphify.export import to_json as _tj, to_html as _th
-        _tj(G, graph_json)
-        if not ("--no-viz" in sys.argv):
-            try:
-                _th(G, communities, str(gf_out / "graph.html"),
-                     node_limit=5000 if G.number_of_nodes() > 5000 else None)
-            except Exception:
-                pass
-        print(f"[graphify optimize] Done — {len(communities)} communities, {G.number_of_nodes()} nodes")
+        print(f"[graphify optimize] Done")
 
     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.
