@@ -5358,6 +5358,103 @@ def main() -> None:
         out_path2.write_text(json.dumps(merged2, ensure_ascii=False), encoding="utf-8")
         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
 
+    elif cmd == "optimize":
+        # graphify optimize --directed [--mode deep] [--out DIR]
+        # Post-process an existing graphify-out/graph.json without re-extraction.
+        #   --directed    rebuild graph as DiGraph (preserves edge direction)
+        #   --mode deep   re-run LLM semantic extraction on code files to add
+        #                 INFERRED edges, then rebuild
+        directed_opt = False
+        deep_opt = False
+        out_dir_opt: Path | None = None
+        for a in sys.argv[2:]:
+            if a == "--directed":
+                directed_opt = True
+            elif a == "--mode" and "--mode=deep" not in str(sys.argv):
+                pass  # handled by the startswith below
+            elif a.startswith("--mode=deep") or a == "--mode deep":
+                deep_opt = True
+            elif a == "--out" and sys.argv.index(a) + 1 < len(sys.argv):
+                out_dir_opt = Path(sys.argv[sys.argv.index(a) + 1])
+            elif a.startswith("--out="):
+                out_dir_opt = Path(a.split("=", 1)[1])
+
+        if not directed_opt and not deep_opt:
+            print("Usage: graphify optimize --directed [--mode deep] [--out DIR]", file=sys.stderr)
+            print("  --directed    rebuild as directed graph (DiGraph)", file=sys.stderr)
+            print("  --mode deep   re-run LLM semantic extraction for richer edges", file=sys.stderr)
+            sys.exit(1)
+
+        from pathlib import Path as _P
+        gf_out = _P("graphify-out")
+        graph_json = gf_out / "graph.json"
+        if not graph_json.exists():
+            print(f"error: {graph_json} not found. Run 'graphify extract' first.", file=sys.stderr)
+            sys.exit(1)
+
+        g_data = json.loads(graph_json.read_text(encoding="utf-8"))
+
+        # ── --directed: rebuild from existing JSON with DiGraph ──────────
+        if directed_opt:
+            print(f"[graphify optimize] Rebuilding as directed graph...")
+            from graphify.build import build_from_json
+            g_directed = g_data.copy()
+            g_directed["directed"] = True
+            G_opt = build_from_json(g_directed, directed=True)
+            # Save
+            from graphify.export import to_json
+            to_json(G_opt, graph_json)
+            print(f"[graphify optimize] Directed graph written: {G_opt.number_of_nodes()} nodes, {G_opt.number_of_edges()} edges")
+
+        # ── --mode deep: semantic LLM extraction on existing code files ──
+        if deep_opt:
+            print(f"[graphify optimize] Re-running semantic extraction in deep mode...")
+            from graphify.detect import detect as _detect
+            detection = _detect(_P("."))
+            code_files = detection.get("files", {}).get("code", [])
+            semantic_files = detection.get("files", {}).get("document", []) + \
+                             detection.get("files", {}).get("paper", []) + \
+                             detection.get("files", {}).get("image", [])
+            # Only run semantic on docs/papers/images — code is already AST-parsed.
+            if semantic_files:
+                from graphify.llm import extract_corpus_parallel
+                # Auto-detect backend (uses env keys)
+                from graphify.llm import detect_backend as _detect_backend
+                backend = _detect_backend()
+                if backend:
+                    sem = extract_corpus_parallel(semantic_files, backend=backend, deep_mode=True)
+                    # Merge semantic edges into the existing graph
+                    g_data.setdefault("edges", []).extend(sem.get("edges", []))
+                    g_data.setdefault("hyperedges", []).extend(sem.get("hyperedges", []))
+                    print(f"[graphify optimize] Added {len(sem.get('edges', []))} edges from deep semantic extraction")
+                    # Rebuild
+                    from graphify.build import build_from_json
+                    G_opt = build_from_json(g_data, directed=g_data.get("directed", False))
+                    from graphify.export import to_json
+                    to_json(G_opt, graph_json)
+                    print(f"[graphify optimize] Graph updated: {G_opt.number_of_nodes()} nodes, {G_opt.number_of_edges()} edges")
+                else:
+                    print("[graphify optimize] No LLM backend configured — skipping semantic extraction", file=sys.stderr)
+            else:
+                print("[graphify optimize] No semantic files (docs/papers/images) found — skipping", file=sys.stderr)
+
+        # Re-cluster
+        print(f"[graphify optimize] Re-clustering...")
+        G_final = json.loads(graph_json.read_text(encoding="utf-8"))
+        from graphify.build import build_from_json as _b2
+        G = _b2(G_final, directed=directed_opt or g_data.get("directed", False))
+        from graphify.cluster import cluster as _cluster
+        communities = _cluster(G)
+        from graphify.export import to_json as _tj, to_html as _th
+        _tj(G, graph_json)
+        if not ("--no-viz" in sys.argv):
+            try:
+                _th(G, communities, str(gf_out / "graph.html"),
+                     node_limit=5000 if G.number_of_nodes() > 5000 else None)
+            except Exception:
+                pass
+        print(f"[graphify optimize] Done — {len(communities)} communities, {G.number_of_nodes()} nodes")
+
     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.
         # Common when following the PowerShell note in README (`graphify .`) or
