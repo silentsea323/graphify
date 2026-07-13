@@ -2519,12 +2519,20 @@ def main() -> None:
 
     cmd = sys.argv[1]
 
+    # Short-form command aliases.
+    _CMD_ALIASES = {
+        "q": "query", "p": "path", "e": "explain", "ex": "extract",
+        "u": "update", "co": "cluster-only", "opt": "optimize",
+        "af": "affected", "cl": "clone", "ep": "export",
+    }
+    cmd = _CMD_ALIASES.get(cmd, cmd)
+
     # Universal help guard: -h/--help/-? anywhere after the command shows help
     # and stops — prevents flags from silently triggering destructive subcommands
     # (e.g. "cursor install --help" was silently installing into Cursor, #821).
     # Exempt: free-text commands (user string may contain these tokens), and
     # "install"/"uninstall" which have their own per-subcommand help handlers.
-    _FREE_TEXT_CMDS = {"query", "explain", "path", "save-result", "install", "uninstall"}
+    _FREE_TEXT_CMDS = {"query", "q", "explain", "e", "path", "p", "save-result", "install", "uninstall"}
     if cmd not in _FREE_TEXT_CMDS and any(a in {"-h", "--help", "-?"} for a in sys.argv[2:]):
         print(f"Run 'graphify --help' for full usage.")
         return
