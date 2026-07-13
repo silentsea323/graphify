@@ -2575,7 +2575,7 @@ def _run_cli() -> None:
     # (e.g. "cursor install --help" was silently installing into Cursor, #821).
     # Exempt: free-text commands (user string may contain these tokens), and
     # "install"/"uninstall" which have their own per-subcommand help handlers.
-    _FREE_TEXT_CMDS = {"query", "q", "explain", "e", "path", "p", "save-result", "install", "uninstall"}
+    _FREE_TEXT_CMDS = {"query", "explain", "path", "save-result", "install", "uninstall"}
     if cmd not in _FREE_TEXT_CMDS and any(a in {"-h", "--help", "-?"} for a in sys.argv[2:]):
         print(f"Run 'graphify --help' for full usage.")
         return
@@ -5441,7 +5441,7 @@ def _run_cli() -> None:
             sys.exit(1)
 
         from pathlib import Path as _P
-        gf_out = _P("graphify-out")
+        gf_out = out_dir_opt if out_dir_opt is not None else _P("graphify-out")
         graph_json = gf_out / "graph.json"
         if not graph_json.exists():
             print(f"error: {graph_json} not found. Run 'graphify extract' first.", file=sys.stderr)
