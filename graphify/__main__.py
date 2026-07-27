@@ -709,6 +709,28 @@ def _run_cli() -> None:
 
     if dispatch_install_cli(cmd):
         return
+
+    # Surface cpp/csharp deep flags as env vars before dispatch.
+    # Keeps registration gating inside extract.py without threading
+    # a flag through every code path.
+    for i, a in enumerate(sys.argv):
+        if a == "--cpp-deep":
+            os.environ["GRAPHIFY_CPP_DEEP"] = "1"
+        elif a == "--csharp-deep":
+            os.environ["GRAPHIFY_CSHARP_DEEP"] = "1"
+        elif a == "--cpp-workers" and i + 1 < len(sys.argv):
+            os.environ["GRAPHIFY_CPP_WORKERS"] = sys.argv[i + 1]
+        elif a.startswith("--cpp-workers="):
+            os.environ["GRAPHIFY_CPP_WORKERS"] = a.split("=", 1)[1]
+        elif a == "--csharp-workers" and i + 1 < len(sys.argv):
+            os.environ["GRAPHIFY_CSHARP_WORKERS"] = sys.argv[i + 1]
+        elif a.startswith("--csharp-workers="):
+            os.environ["GRAPHIFY_CSHARP_WORKERS"] = a.split("=", 1)[1]
+        elif a == "--compile-db" and i + 1 < len(sys.argv):
+            os.environ["GRAPHIFY_CPP_COMPILE_DB"] = sys.argv[i + 1]
+        elif a.startswith("--compile-db="):
+            os.environ["GRAPHIFY_CPP_COMPILE_DB"] = a.split("=", 1)[1]
+
     dispatch_command(cmd)
 
 
