@@ -2346,6 +2346,49 @@ def main() -> None:
             raise
 
 
+def _run_optimize() -> None:
+    """graphify optimize — set directed flag and optionally re-run deep mode."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    directed = any(a in ("--directed", "-d") for a in sys.argv)
+    mode_deep = any(a in ("--mode", "-m") for a in sys.argv) and "deep" in sys.argv
+    out_dir = None
+    for i, a in enumerate(sys.argv):
+        if a in ("--out", "-o") and i + 1 < len(sys.argv):
+            out_dir = _Path(sys.argv[i + 1])
+        elif a.startswith("--out="):
+            out_dir = _Path(a.split("=", 1)[1])
+
+    graphify_out = out_dir or _Path("graphify-out")
+    graph_path = graphify_out / "graph.json"
+    if not graph_path.is_file():
+        print(f"[graphify optimize] No graph.json found at {graph_path}", file=sys.stderr)
+        sys.exit(1)
+
+    if directed:
+        g_data = _json.loads(graph_path.read_text(encoding="utf-8"))
+        if g_data.get("directed") is True:
+            print("[graphify optimize] Already directed — nothing to do")
+            return
+        # Set directed flag
+        tmp = graph_path.with_suffix(".tmp.json")
+        if "directed" not in g_data:
+            # Simulate directed post-build via export.py
+            from graphify.export import _simulate_directed_post_build
+            _simulate_directed_post_build(graph_path, tmp)
+            tmp.replace(graph_path)
+        else:
+            g_data["directed"] = True
+            tmp.write_text(_json.dumps(g_data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(graph_path)
+        g2 = _json.loads(graph_path.read_text(encoding="utf-8"))
+        print(f"[graphify optimize] directed=true ({len(g2.get('nodes',[])):,} nodes, {len(g2.get('links',[])):,} edges)")
+
+    if mode_deep:
+        print("[graphify optimize] --mode deep requires re-running extraction.", file=sys.stderr)
+
+
 def _run_cli() -> None:
     for _stream in (sys.stdout, sys.stderr):
         if _stream is not None and hasattr(_stream, "reconfigure"):
@@ -2562,13 +2605,17 @@ def _run_cli() -> None:
 
     cmd = sys.argv[1]
 
-    # Short-form command aliases.
-    _CMD_ALIASES = {
+    # ── Command aliases (shorthand) ────────────────────────────────────
+    _ALIASES = {
         "q": "query", "p": "path", "e": "explain", "ex": "extract",
         "u": "update", "co": "cluster-only", "opt": "optimize",
-        "af": "affected", "cl": "clone", "ep": "export",
     }
-    cmd = _CMD_ALIASES.get(cmd, cmd)
+    cmd = _ALIASES.get(cmd, cmd)
+
+    # ── graphify optimize ─────────────────────────────────────────────
+    if cmd == "optimize":
+        _run_optimize()
+        return
 
     # Universal help guard: -h/--help/-? anywhere after the command shows help
     # and stops — prevents flags from silently triggering destructive subcommands
