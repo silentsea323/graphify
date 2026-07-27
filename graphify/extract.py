@@ -5719,16 +5719,11 @@ def extract(
                 "weight": 1.0,
             })
 
-    # Opt-in deep C/C++ enhancement (libclang: macro expansion, cross-DLL calls,
-    # header dedup). Self-gates on GRAPHIFY_CPP_DEEP + libclang availability and
-    # registers its resolver into the same registry; a closed gate is a no-op so the
-    # tree-sitter baseline below is unchanged. Import is lazy and failure-isolated so
-    # a missing cpp_deep package never affects the default path.
-    _cpp_deep_was_enabled = False
+    # Opt-in deep C/C++ pass (libclang). Gated by --cpp-deep / GRAPHIFY_CPP_DEEP.
+    # Registers into the resolver_registry; a missing cpp_deep package is a no-op.
     try:
         from graphify.cpp_deep import maybe_register as _cpp_deep_maybe_register
         _cpp_deep_maybe_register()
-        _cpp_deep_was_enabled = True
     except ImportError:
         pass
     except Exception:
@@ -5736,7 +5731,7 @@ def extract(
         _log = logging.getLogger(__name__)
         _log.warning("cpp_deep registration failed, falling back to tree-sitter", exc_info=True)
 
-    # Opt-in deep C# pass (Roslyn). Same pattern as cpp_deep.
+    # Opt-in deep C# pass (Roslyn). Gated by --csharp-deep / GRAPHIFY_CSHARP_DEEP.
     try:
         from graphify.csharp_deep import maybe_register as _csharp_deep_maybe_register
         _csharp_deep_maybe_register()
